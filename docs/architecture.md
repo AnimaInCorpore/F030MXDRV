@@ -18,7 +18,7 @@ routine receives the register in `d1.b` and data in `d2.b`, mirrors the byte in
 `OPMBuf`, then writes the X68000 OPM ports. `src/m68k/mxdrv_port.s` preserves
 those input conventions and replaces the hardware write with one DSP word.
 
-## Host/DSP protocol v25
+## Host/DSP protocol v26
 
 Every transport unit is one DSP/host 24-bit word. The upper byte is an opcode.
 
@@ -46,9 +46,9 @@ Every transport unit is one DSP/host 24-bit word. The upper byte is an opcode.
 | `14 00 00` | run the 2048-frame block-oriented algorithm-0 channel spike | deterministic checksum `0f 26 66` |
 | `15 00 00` | run the 2048-frame block-oriented algorithm-7 carrier spike | deterministic checksum `89 eb 00` |
 | `16 00 aa` | run the 2048-frame mixed-topology spike for algorithm `aa = 1..6` | per-algorithm deterministic checksum |
-| `17 00 00` | run the 256-block live-SSI decoded-control and envelope engine | deterministic checksum `98 4e 55` |
-| `18 00 00`, then an event count, 0–224 packed writes, the PCM8 pan word, and 512 mono PCM words after `52 44 59` — none when pan bit 2 flags a silent period | accept the first production period, render the realtime FM buffer, and start interrupt-fed SSI | ready token, then `00 00 00` when the upload is owned |
-| `19 00 00`, with the same variable payload | accept the next production period, render 16 32-frame FM blocks, and switch at the following whole-buffer boundary | ready token, then `00 00 00` when the upload is owned |
+| `17 00 00` | run the 256-block live-SSI decoded-control and envelope engine | deterministic checksum `21 ef 90` |
+| `18 00 00`, then an event count, 0–224 packed writes, the PCM8 pan word, and 512 mono PCM words after `52 44 59` — none when pan bit 2 flags a silent period | accept the first production period, render the realtime FM buffer, and start interrupt-fed SSI. A write's top byte names the 32-frame block (0–15, nondecreasing) at whose start it applies | ready token, then `00 00 00` when the upload is owned |
+| `19 00 00`, with the same variable payload | accept the next production period, render 16 32-frame FM blocks, and switch at the following whole-buffer boundary | ready token, then, when the upload is owned, `00 00 nn`: the periods played again since the last answer (always 0 without command `1a`) |
 | `1a 00 00` | opt into the boundary-wait host service: a parked `19` refill is received during the previous period's boundary wait, so its whole payload is resident before the handoff that frees its target buffer; the receive itself is boundary-aware and may straddle the wrap, performing the stereo-safe handoff in place. Cleared by reset, stop, and a new realtime start. The production player enables it once per session; conformance and capture flows never do, keeping their scored stream-loop command timing | `00 00 00` |
 | anything else | unsupported command | `ff ff ff` |
 
@@ -57,7 +57,7 @@ conformance replay deterministic. The emulated YM2151 busy flag remains set
 until command `04` advances the 64 input clocks represented by one native
 sample. Command `04` is a testable sample clock, not the eventual real-time
 audio path. Command `0e` supplies the event transport used by both SSI-driven
-synthesis loops: up to 32 writes are accepted in nondecreasing
+synthesis loops: up to 256 writes are accepted in nondecreasing
 modular order and applied before the exact native sample. The storage is a ring
 FIFO, so the host can refill slots after earlier entries are consumed. The
 16-bit clock wraps naturally; entries must be no more than 32,767 samples
@@ -77,17 +77,17 @@ left/right pair as a conformance probe retained after the stream stops.
 
 Commands `18` and `19` are the production realtime counterparts. Each receives
 a count and up to 224 ordered, coalesced YM writes followed by the common PCM8
-pan word and, unless that word carries the silent flag (bit 2, protocol v25),
+pan word and, unless that word carries the silent flag (bit 2, since protocol v25),
 512 signed mono PCM frames. The host raises the flag whenever no PDX voice is
 active, so an FM-only song never transfers PCM at all; the DSP then leaves
 its planar streams untouched and treats them as unwritten (below), which is
 bit-identical to receiving zeros. Only when the previous period ended on a
 nonzero host point does the DSP synthesize one explicit zero block, because
 the two-tap filter still owes frame 0 half of that point. The DSP first
-receives the event words into a short-loop staging array, then queues them
-at the current rolling timestamp after the complete blind TOS bulk upload is
-safe; a burst longer than the 32-entry queue drains the due entries in place
-while the commit's walker is parked. It expands a received mono block into
+receives the event words into a short-loop staging array, then, after the
+complete blind TOS bulk upload is safe, queues each at the first native sample
+of the block its top byte names (`rt5_commit_stamped_events`); the 256-entry
+queue holds a whole burst. It expands a received mono block into
 the selected planar 24-bit accumulators, applies the two-tap PCM anti-image
 filter, and renders 16 operator-major 32-frame blocks into a 1024-word SSI
 buffer. Every block starts with a written flag per planar stream, seeded
@@ -229,10 +229,10 @@ output — and the command checksum — are bit-identical to the cleared-ring
 ordering. Algorithms 6/7 route their already-summed
 carrier rings through a separate decoded-pan path. The command explicitly
 clears a latched SSI underrun before restoring the external Y map and exact
-phase cache. Its checksum is `b9 f2 c1`.
+phase cache. Its checksum is `21 ef 90`.
 
-Hatari measures 329.58 cycles per codec frame over the 8,192-frame,
-256-block profile against the 489.40-cycle budget, leaving 159.82 cycles
+Hatari measures 350.01 cycles per codec frame over the 8,192-frame,
+256-block profile against the 489.40-cycle budget, leaving 139.39 cycles
 (32.7%). Dynamic topology/pan routing, planar PDX accumulation, final
 saturation, live SSI, the full decoded register control path, and decoded
 envelope curvature therefore fit the budget together. That figure is a
@@ -316,7 +316,7 @@ protocol version in the ping reply whenever either side changes incompatibly.
    and the write-busy status bit are implemented.
 5. **Falcon audio (production path complete under emulation):** the exact DSP path converts 1280 native
    62.5 kHz samples into 1007 frames at the Falcon's 25.175 MHz / 4 / 128 codec
-   rate. Protocol v24 provides the production 512-frame, 32.780 kHz realtime path.
+   rate. The production path is the 512-frame, 32.780 kHz realtime one.
    Both feed 16-bit, two-word SSI network frames from a fast transmit
    interrupt using two aligned external-X buffers. The normal interrupt mutates
    only its dedicated `r6/m6` pair; a separate long exception path reads SSISR
@@ -337,7 +337,7 @@ protocol version in the ping reply whenever either side changes incompatibly.
    time by 47.81x before steady SSI and host-port overhead. That exact kernel is
    retained as the conformance reference. The production block kernel renders
    eight channels, mixed PDX, decoded controls, block envelopes, and live SSI
-   at 329.58 cycles per codec frame against a 489.40-cycle budget. Its relaxed
+   at 350.01 cycles per codec frame against a 489.40-cycle budget. Its relaxed
    boundary is block-rate envelope/LFO evolution and codec-rate synthesis;
    ordered writes split blocks at their first landing frame, and DT1/DT2 plus
    noise-frequency/output substitution are integrated. An embedded second-stage P-memory loader removes the
@@ -352,7 +352,7 @@ protocol version in the ping reply whenever either side changes incompatibly.
    pan, voice start/stop and active masks, and signed 16-bit saturation. A
    generated oracle checks low-nibble-first decoding, predictor and step state,
    sample exhaustion, malformed bank ranges, and deterministic two-voice mixer
-   frames under Hatari. The protocol-v24 player renders 512 PDX frames on the
+   frames under Hatari. The player renders 512 PDX frames on the
    host with a voice-major mono block mixer, uploads them with global pan and
    batched YM writes, combines them with the realtime FM kernel, and double-
    buffers the result through Falcon SSI. The
@@ -542,10 +542,12 @@ codec-rate engine must update feedback and modulation on every produced sample;
 holding selected native outputs is not a valid shortcut because those outputs
 feed later operator state.
 
-Protocol v24 satisfies the write-latency clause: the production kernel
+The production kernel satisfies the write-latency clause: it
 splits a block at each queued write's landing frame, draining and decoding
 between the segments, so effects land on the first codec frame at or after
-their native timestamps. The envelope, AM, LFO, and timer advances keep their
+their native timestamps. Since protocol v26 a refill's writes are stamped with
+the first native sample of the block their sequencer tick falls in, so the
+player's own writes land on block starts and split nothing. The envelope, AM, LFO, and timer advances keep their
 documented block cadence; only register effects split. DT1/DT2 pitch offsets are decoded per operator since the channel pitch rebuild
 adopted the exact engine's position and detune semantics, and register $0f is
 decoded into channel-7 noise substitution: operator 31's sine mutes while a
@@ -591,7 +593,7 @@ Falcon. `SOUND_CLK25M` is therefore the only supported production clock, and
 the 32.780 kHz cadence is chosen from the 25.175 MHz table. The external-clock
 exception is real but requires non-stock hardware: an external 32 MHz
 oscillator on the DSP port is codec-legal and would make 41,666.67 Hz
-available, against a 385-cycle frame budget that the measured 329.58-cycle
+available, against a 385-cycle frame budget that the measured 350.01-cycle
 kernel fits. That remains an optional future mode, not a supported
 configuration.
 

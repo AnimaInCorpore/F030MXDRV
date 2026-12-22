@@ -20,6 +20,12 @@ from pathlib import Path
 CODEC_RATE = 25_175_000.0 / 4.0 / 192.0
 PHASE_MODULUS = 1 << 22
 SLOW_NOISE_LATCH_NATIVE_SAMPLES = 8
+# The fastest noise is a new value every native sample: white up to 31.25 kHz.
+# The exact reference takes every codec frame's native sample as it is, which
+# folds what lies above the codec's Nyquist frequency back into its range. The
+# DSP leaves that part out, as the chip's own output filter does, so its level
+# is the share of the noise's power below that frequency.
+FAST_NOISE_IN_BAND = math.sqrt(CODEC_RATE / 62_500.0)
 BASE_SCENARIOS = (
     "pitch", "detune", "timing", "envelope", "lfo", "noise", "noise-slow",
     "noise-left", "noise-right", "lfo-am-off", "lfo-pm",
@@ -557,12 +563,15 @@ def compare_suites(
             )
         if scenario in ("noise-left", "noise-right"):
             # One-sided panning: the noise must reach the reference's output
-            # at the reference's level and leave the other output silent.
+            # at the reference's level (for the DSP, its in-band part) and
+            # leave the other output silent.
             column = "left" if scenario == "noise-left" else "right"
             other = "right" if scenario == "noise-left" else "left"
             side_ratio = rms(candidate[scenario].column(column)) / max(
                 rms(reference[scenario].column(column)), 1e-9
             )
+            if implementation_model is not None:
+                side_ratio /= FAST_NOISE_IN_BAND
             leak_ratio = rms(candidate[scenario].column(other)) / max(
                 rms(candidate[scenario].column(column)), 1e-9
             )

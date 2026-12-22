@@ -90,7 +90,7 @@ STATE_RANGES: tuple[tuple[str, str, str, int], ...] = (
     ("y", "rt5_phase", "rt5_phase", 31),
     ("y", "rt5_env_a", "rt5_operator_increment", 31),
     ("x", "rt5_env_state", "rt5_env_key_phase", 0),
-    ("x", "rt5_env_target", "rt5_runtime_output", 0),
+    ("x", "rt5_channel_fb_shift", "rt5_runtime_output", 0),
     ("y", "rt5_env_b", "rt5_env_b", 31),
     ("x", "rt5_channel_control", "rt5_channel_control", 7),
     ("x", "ym_queue_count", "ssi_refill_buffer", 0),
@@ -157,7 +157,7 @@ def compile_scenario(events: list[TraceEvent], frames: int) -> bytes:
     if frames % BUFFER_FRAMES:
         raise ValueError("frame count must be a whole number of 512-frame buffers")
     if len(events) > 32:
-        raise ValueError("scenario does not fit the 32-entry FIFO ring")
+        raise ValueError("scenario has more than the 32 events CAPTURE.SCN can hold")
     blob = struct.pack(">4sLHH", b"SCN1", frames, len(events), 0)
     for event in events:
         if not 0 <= event.sample <= 0x7FFF:
@@ -483,20 +483,21 @@ def effective_attack_rate(registers: dict[int, int], op_major: int) -> int:
 
 def attack_level(before: int, alpha: float, frames: int) -> int:
     """ymfm's overshooting exponential toward -1024, in 10.13 units."""
-    scaled = alpha ** (frames / 64.0)
+    scaled = alpha ** (frames / BLOCK_FRAMES)
     level = scaled * (before + (1 << 23)) - (1 << 23)
     return max(0, min(LEVEL_MAX, int(round(level))))
 
 
-def mid_block_level(before: int, after: int, multiplier: int) -> int:
-    """Analytic 32-frame level from the published full-block affine step."""
-    if before == after:
-        return before
-    alpha = multiplier / (1 << 23)
-    alpha_half = alpha**0.5
-    addend = after - alpha * before
-    mid = alpha_half * before + addend / (1.0 + alpha_half)
-    return max(0, min(LEVEL_MAX, int(round(mid))))
+def level_inside_block(before: int, after: int, state: int, multiplier: int, frames: int) -> int:
+    """The level `frames` into a block, from its two boundary levels. The chip's
+    decays are linear in level; an attack follows the published full-block
+    affine step (whose multiplier word means something else for a decay)."""
+    share = frames / BLOCK_FRAMES
+    if state & 6 == 0 and 0 < multiplier < (1 << 23) - 1 and before != after:
+        alpha = multiplier / (1 << 23)
+        share = (1.0 - alpha**share) / (1.0 - alpha)
+    level = before + (after - before) * share
+    return max(0, min(LEVEL_MAX, int(round(level))))
 
 
 # Bit-exact mirror of rt5_rebuild_channel_pitch, so segment increments exist
@@ -866,12 +867,9 @@ def reconstruct_rows(
                 env = min(1023, max(0, level >> 13))
                 state = 1
             else:
-                if offset < 32:
-                    mid = mid_block_level(before, after, entry.env_a[e_slot])
-                    level = before + (mid - before) * offset // 32
-                else:
-                    mid = mid_block_level(before, after, entry.env_a[e_slot])
-                    level = mid + (after - mid) * (offset - 32) // 32
+                level = level_inside_block(
+                    before, after, entry.env_states[e_slot], entry.env_a[e_slot], offset
+                )
                 env = min(1023, max(0, level >> 13))
                 state = dsp_state_to_ymfm(exit_.env_states[e_slot])
             row += [phase, env, state]

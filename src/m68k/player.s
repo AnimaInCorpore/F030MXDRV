@@ -32,7 +32,8 @@ PLAYER_SNDSTAT_CLIPL   equ     4
 PLAYER_SNDSTAT_CLIPR   equ     5
 PLAYER_LOOP_BUDGET     equ     2
 PLAYER_FADE_SPEED      equ     8
-PLAYER_STAGE_LONGS     equ     2+DSP_RT_BATCH_MAX+DSP_RT_PCM_WORD_COUNT
+PLAYER_STAGE_PCM       equ     2+DSP_RT_BATCH_MAX
+PLAYER_STAGE_LONGS     equ     PLAYER_STAGE_PCM+DSP_RT_PCM_WORD_COUNT
 
         text
 
@@ -578,8 +579,23 @@ player_files_loaded:
         beq     player_start_audio
         Cconws  player_pdx_warning
 player_start_audio:
+        ; Prepare the first two periods before SSI starts: the second is due
+        ; one period later, which with samples to decode is not enough time.
+        bsr     dsp_prepare_realtime_start
+        tst.l   d0
+        bne     player_dsp_error
+        ; From here on ordered pump writes ride with the PCM refill that
+        ; consumes them, avoiding dozens of per-write XBIOS handshakes.
+        bsr     mxdrv_ym_batch_enable
+        bsr     mxdrv_mdx_period_start
+        clr.w   player_stage_next
+        bsr     player_stage_begin
+        bsr     mxdrv_mdx_period_pump
+        bsr     player_stage_payload
+        tst.l   d0
+        bne     player_dsp_error
         VB      vb_txt_audiostart
-        bsr     dsp_start_realtime_audio
+        bsr     dsp_send_realtime_audio
         VBH
         cmp.l   #DSP_REPLY_OK,d0
         bne     player_dsp_error
@@ -594,10 +610,9 @@ player_start_audio:
         bsr     mxdrv_mdx_clock_resync
         move.b  #1,player_audio_started
         VB      vb_txt_looping
-        ; Once SSI is live, ordered pump writes ride with the PCM refill that
-        ; consumes them, avoiding dozens of per-write XBIOS handshakes.
-        bsr     mxdrv_ym_batch_enable
-        clr.w   player_stage_next
+        bsr     player_post_staged
+        cmp.l   #DSP_REPLY_OK,d0
+        bne     player_dsp_error
 
 player_loop:
         ; The delivery wait below is the playback cadence: one announced
@@ -607,7 +622,10 @@ player_loop:
         ; refill exchange; the already-finished payload still leaves through
         ; the producer seams (dsp_rt_submit_poll) the moment the DSP frees a
         ; buffer. See docs/hatari-timing.md.
-        bsr     mxdrv_mdx_clock_pump
+        ; The ticks run on the audio's own time, period by period, and their
+        ; writes and PCM starts land on the 32-frame block they fall in.
+        bsr     player_stage_begin
+        bsr     mxdrv_mdx_period_pump
         tst.w   d0
         beq     player_finish_drain
         ; After the loop budget the song eases out instead of repeating
@@ -641,28 +659,37 @@ player_refill:
         bne     player_dsp_error
         bra     player_loop
 
-; Assemble the next realtime refill payload in the idle staging buffer: the
-; command word, the coalesced YM burst, then the mixed PCM period. The PDX
-; mix polls the pending delivery at its internal seams.
-; out: d0.l = 0, or -1 after a batch overflow report
-player_stage_payload:
+; Open the next period in the idle staging buffer: its PCM is rendered in place,
+; at the buffer's end, while the sequencer's ticks run.
+player_stage_begin:
         moveq   #0,d0
         move.w  player_stage_next,d0
         mulu.w  #PLAYER_STAGE_LONGS*4,d0
-        lea     player_stages,a3
+        lea     player_stages+PLAYER_STAGE_PCM*4,a3
         adda.l  d0,a3
+        move.l  a3,player_stage_pcm
+        bra     mxdrv_pdx_period_begin
+
+; Assemble the refill payload once the period's ticks have run: the rest of the
+; PCM, and before it the command word and the coalesced YM burst, ending where
+; the PCM's pan word stands. The PDX mix polls the pending delivery at its
+; internal seams.
+; out: d0.l = 0, or -1 after a batch overflow report
+player_stage_payload:
+        bsr     mxdrv_pdx_period_end
+        move.l  d0,player_stage_count  ; pan word plus any sample words
+        moveq   #0,d0
+        move.w  mxdrv_ym_batch_count,d0
+        addq.l  #2,d0                  ; the command and the event count
+        lsl.l   #2,d0
+        movea.l player_stage_pcm,a3
+        suba.l  d0,a3
         move.l  a3,player_stage_base
         move.l  #DSP_CMD_REFILL_RT_MIXED,(a3)+
-        bsr     mxdrv_ym_batch_copy
-        tst.l   d0
-        bne     player_stage_return
         move.l  d5,-(sp)
-        bsr     mxdrv_pdx_mix_block
+        bsr     mxdrv_ym_batch_copy
+        add.l   d5,player_stage_count
         move.l  (sp)+,d5
-        add.l   d0,d5                  ; pan word plus any sample words
-        move.l  d5,player_stage_count
-        moveq   #0,d0
-player_stage_return:
         rts
 
 ; Hand the staged payload to the submission pipeline and rotate to the next
@@ -728,6 +755,7 @@ player_cleanup_error:
         moveq   #-1,d7
 
 player_cleanup:
+        bsr     mxdrv_pdx_period_cancel
         bsr     mxdrv_ym_batch_disable
         moveq   #5,d0
         bsr     mxdrv_call
@@ -898,6 +926,8 @@ player_stages:
         ds.l    3*PLAYER_STAGE_LONGS
 player_stage_base:
         ds.l    1
+player_stage_pcm:
+        ds.l    1                       ; the period being prepared: its pan word
 player_stage_count:
         ds.l    1
 player_stage_next:

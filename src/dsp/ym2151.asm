@@ -3,6 +3,13 @@
 ; The register, phase, envelope, algorithm, feedback, panning, and YM3012
 ; behavior here follows the vendored MAME/ymfm core. Continuous SSI output is
 ; layered on top of this command-clocked kernel.
+;
+; The production path's accuracy (2026-12-22; measured note by note against ymfm, the same changes as in F030Arcade's
+; ddragon and sf2ce): operator 1's feedback loop runs RT5_FB_STEPS times a frame from feedback 4 on, with ymfm's full
+; serial depth (a block that would be late takes the plain loop: rt5_render_runtime_block); a decay is played at its
+; block's mean power, and a key-on inside a block starts its envelope there (rt5_env_key_partial); a sustain level of 0
+; has no first decay; the AM pass follows the envelope pass; register 1's LFO reset is done; the noise carries only its
+; share of power below the codec's Nyquist frequency.
 
         include 'ioequ.inc'
         include 'protocol.inc'
@@ -391,11 +398,9 @@ ym_feedback_in:
 ym_lfo_noise_wave:
         ds      256
 
-; Up to 32 exact register events on the rolling 16-bit native-sample clock.
-ym_write_queue_times:
-        ds      32
-ym_write_queue_commands:
-        ds      32
+; (free: the event queue of up to DSP_RT_QUEUE_SIZE writes is at X:$3000)
+ym_write_queue_free:
+        ds      64
 
 ; PM-independent per-operator frequency data, rebuilt together with the
 ; phase-step cache. The dynamic-PM path derives each sample's step from
@@ -444,19 +449,20 @@ rt5_event_commands:
 ; sine-table index units) feeds modulator stages, each algorithm body pointing
 ; n7 at the constant offset matching the stage's role. The live words carry
 ; this block's AM; the base pairs below hold the AM-free decoded gains.
-        org     x:$540
+; The four arrays follow one another, so a rebuild writes an operator's four
+; gains with one pointer and a step of 32.
+        org     x:$3280
 rt5_operator_gain_out:
         ds      32
 rt5_operator_gain_mod:
         ds      32
-
-; AM-free base gains plus the block AM state, all touched only at block
-; boundaries or decode time.
-        org     x:$24c0
 rt5_operator_gain_base_out:
         ds      32
 rt5_operator_gain_base_mod:
         ds      32
+
+; The block AM state, touched only at block boundaries or decode time.
+        org     x:$2500
 rt5_lfo_step_block_lo:
         ds      1                       ; low pair words of the scaled steps
 rt5_lfo_step_tick_lo:
@@ -639,8 +645,7 @@ rt5_pm_multiplier:
         org     x:$2400
 rt5_env_state:
         ds      32                      ; bits 2:0 ADSR, bit 3 active, bit 4 keyed
-rt5_tl_base:
-        ds      32                      ; decoded 0.23 total-level amplitude
+        ds      32                      ; (free)
 rt5_active_list:
         ds      32
 rt5_active_count:
@@ -656,9 +661,25 @@ rt5_env_rate:
 rt5_env_key_phase:
         ds      1
 
-        org     x:$2480
+; Paired by address with rt5_env_b in Y, so one pointer reads both.
+        org     x:$2b00
 rt5_env_target:
         ds      32                      ; cached 10.13 sustain-level target
+
+; Per operator: its total level, and in Y the address of its live output gain
+; (channel-major), from which the other three gains follow in steps of 32.
+        org     x:$3c00
+rt5_tl_base:
+        ds      32                      ; decoded 0.23 total-level amplitude
+        org     y:$3c00
+rt5_gain_pointer:
+        ds      32
+
+; 2^(-level/64) for every 10-bit attenuation, silent at 1023; both tables are
+; built at every realtime start (rt5_build_gain_tables). 1024-aligned for r0.
+        org     x:$3400
+rt5_level_gain:
+        ds      1024
 
 ; Per-channel operator-1 feedback-history shift, 9-FB, rebuilt by the
 ; register decode beside the packed dispatch word. rt5_render_channel parks
@@ -687,6 +708,8 @@ rt5_pending_switched:
         ds      1
 rt5_early_enable:
         ds      1
+rt5_noise_share:
+        ds      1                       ; the noise's part inside the codec's band
 
 ; Production event staging. One full coalesced host batch - up to a complete
 ; eight-channel voice load - rides a single refill payload, so the former
@@ -724,248 +747,132 @@ ym_phase_step_cache:
 ; -----------------------------------------------------------------------------
 ; This is the only recurring per-block envelope cost, so it leads the program
 ; inside internal P RAM ($0080-$01ff) where instruction fetches avoid the
-; external-memory penalty; the amortized event-decode helpers live in the
-; external island instead. Each envelope-active operator advances by one
-; composed full-block affine step - the capture harness derives mid-block
-; levels analytically from the same defining recurrence - and its AM gain
-; pair is rebuilt only when the 10-bit attenuation actually moved. R4 walks
-; the active list; a retirement swaps the list tail into the current slot.
+; external-memory penalty; the rare paths and the amortized event-decode
+; helpers live in external P instead. Each envelope-active operator advances by
+; one composed full-block affine step - the capture harness derives mid-block
+; levels analytically from the same defining recurrence - and its gains are
+; rebuilt only when the 10-bit attenuation actually moved. R4 walks the active
+; list; a retirement swaps the list's tail into the current slot, so the count
+; at the start is the number of operators to visit.
+;
+; Every array has a pointer of its own that stays put (rt5_env_scan_pointers):
+; r0 the level gains, r1 the levels, r2 (= 0) the multipliers, r3 the addends
+; in Y and the sustain targets in X, r5 the states, r7 the total levels in X
+; and the gain pointers in Y. x1 = the 10-bit attenuation's mask, y1 = silence.
 rt5_env_scan:
         move    x:rt5_active_count,a
-        move    #>rt5_active_list,x0
-        add     x0,a
-        move    a1,y1                   ; list end, held across the helpers
+        tst     a
+        jeq     rt5_env_scan_done
+        jsr     rt5_env_scan_pointers
         move    #rt5_active_list,r4
-rt5_env_scan_next:
-        move    r4,b
-        cmp     y1,b                    ; walker - end
-        jge     rt5_env_scan_done
-        move    x:(r4),b                ; operator index
-        ; fall through: the advance body is fused into the walk, ending in
-        ; either rt5_env_keep_done or a retirement jump back to this loop
-        move    b1,n1
-        move    b1,n2
-        move    b1,n3
-        move    b1,n5
-        ; a unity multiplier with a zero addend can never move the level
-        ; again: rebuild the gain once and retire the operator. The three
-        ; pointer loads interleave so each fills the address-pipeline slot
-        ; of the previous one; y:(r3+n3) stays wrap-free under m3=63
-        ; because rt5_env_b is 64-aligned and n3 is at most 31.
-        move    #0,r2
-        move    #rt5_env_b,r3
-        move    y:(r2+n2),x0            ; block multiplier
-        move    #rt5_envelope_level,r1
-        move    y:(r3+n3),a             ; block addend
-        tst     a                       ; a zero addend can never move the
-        jne     rt5_env_op_moving       ; level: attack addends are a-1 and
-        jsr     rt5_env_gain_op         ; zero decay addends pair with unity
-        jmp     rt5_env_remove
-rt5_env_op_moving:
-        move    x:(r1+n1),y0            ; pre-advance level, kept for the
-                                        ; gain-rebuild change test below
-        mac     x0,y0,a                 ; end-of-block level
-        move    #rt5_env_state,r5
-        move    #>$7fe000,x1            ; 1023 in 10.13 units
-        move    x:(r5+n5),b
-        jset    #2,b1,rt5_env_cap_path  ; release
-        jclr    #1,b1,rt5_env_attack_path
-        jset    #0,b1,rt5_env_cap_path  ; sustain
-        ; decay: the silence cap first, then the sustain boundary against
-        ; the target the decay-entry reload cached for this operator
-        cmp     x1,a
-        jge     rt5_env_retire_capped
-        move    #rt5_env_target,r3
-        nop
+        do      a1,rt5_env_scan_done
+        move    x:(r4)+,x0              ; the operator
+        move    x0,n1
+        move    x0,n3
+        move    x0,n5
+        move    x:(r1+n1),y0            ; the level before
+        move    y:(r3+n3),a             ; the block's addend
+        tst     a       x:(r5+n5),b     ; zero can never move the level: attack
+        jeq     rt5_env_scan_still      ; addends are multiplier-1
+        jclr    #1,b1,rt5_env_scan_attack
+        add     y0,a                    ; end-of-block level
+        jset    #0,b1,rt5_env_scan_cap  ; sustain
+        ; decay: up to the target the decay-entry reload cached
         move    x:(r3+n3),x0
         cmp     x0,a
-        jlt     rt5_env_store_keep
-        ; the decay reached its sustain level: keep the level, switch to D2R
-        move    x:(r5+n5),b
-        bset    #0,b1
-        move    b1,x:(r5+n5)
-        move    a1,x:(r1+n1)
-        jsr     rt5_env_transition_reload
-        jmp     rt5_env_finish_keep
-rt5_env_attack_path:
-        ; the affine attack converges past four attenuation units within the
-        ; block in which the exact recurrence lands on zero
-        move    #>$008000,x0
-        cmp     x0,a
-        jge     rt5_env_store_keep
-        clr     a
-        bclr    #0,b1
-        bset    #1,b1
-        move    b1,x:(r5+n5)
-        move    a1,x:(r1+n1)
-        jsr     rt5_env_transition_reload
-        jmp     rt5_env_finish_keep
-rt5_env_cap_path:
-        cmp     x1,a
-        jge     rt5_env_retire_capped
-rt5_env_store_keep:
-        move    a1,x:(r1+n1)
+        jge     rt5_env_scan_decayed
+rt5_env_scan_store:
         ; skip the gain rebuild while the 10-bit attenuation is unchanged
+        tfr     y0,b    a1,x:(r1+n1)
         move    a1,x0
-        move    y0,b
-        eor     x0,b
-        move    #>$ffe000,y0
-        and     y0,b
-        jeq     rt5_env_keep_done
-rt5_env_finish_keep:
-        jsr     rt5_env_gain_op
-rt5_env_keep_done:
-        move    (r4)+
-        jmp     rt5_env_scan_next
+        eor     x0,b    n1,n2
+        and     x1,b    n1,n7
+        jeq     rt5_env_scan_kept
+        ; the block sounds at its mean power: a fast decay's end lies up to
+        ; 10 dB below that (rt5_env_lead; zero for the slow rates)
+        move    y:(r2+n2),b
+        sub     b,a     #>$000400,y0
+rt5_env_scan_gain:
+        ; gain = total level * 2^(-level/64), for both roles, live and AM-free
+        move    a1,x0
+        mpy     x0,y0,a #32,n2          ; the level's 10-bit attenuation
+        move    a1,n0
+        move    x:(r7+n7),y0
+        move    x:(r0+n0),x0
+        mpy     x0,y0,a #>RT5_MOD_GAIN_SCALE,x0
+        move    y:(r7+n7),r2
+        move    a1,y0
+        mpy     x0,y0,b y0,x:(r2)+n2    ; live: output scale, and
+        move    b1,x:(r2)+n2            ; modulation scale (ymfm's out>>1)
+        move    y0,x:(r2)+n2            ; the next block's AM pass rescales any
+        move    b1,x:(r2)               ; AM-active channel from this base pair
+        move    #0,r2
+rt5_env_scan_kept:
+        nop
 rt5_env_scan_done:
         rts
-; Rebuild both AM gain variants of the operator in N1 from its total-level
-; base and current envelope level: gain = tl * 2^(-level/64), decomposed
-; into the generated 64-entry fraction table and a per-octave shift.
-rt5_env_gain_op:
-        move    #rt5_envelope_level,r1
-        nop
-        move    x:(r1+n1),x0
+rt5_env_scan_attack:
+        jset    #2,b1,rt5_env_scan_release
+        move    n1,n2
+        move    n1,n7
+        move    y:(r2+n2),x0
+        mac     x0,y0,a #>$008000,x0    ; end-of-block level
+        ; the affine attack converges past four attenuation units within the
+        ; block in which the exact recurrence lands on zero
+        cmp     x0,a    a1,x:(r1+n1)
+        jlt     rt5_env_scan_peak
         move    #>$000400,y0
-        mpy     x0,y0,a                 ; integer level = level >> 13
-        move    #>1023,x0
-        cmp     x0,a
-        jge     rt5_env_gain_silent
-        move    a1,x0
-        move    #>$020000,y0
-        mpy     x0,y0,b                 ; octave = level >> 6
-        move    b1,b                    ; drop B0 fraction bits: REP of a
-                                        ; zero count would run 65536 times
-        move    #>$00003f,y0
-        and     y0,a
-        move    #>rt5_env_fraction,x0
-        add     x0,a
-        move    a1,r3
-        nop
-        movem   p:(r3),y0               ; 2^(-fraction/64)
-        move    #rt5_tl_base,r1
-        nop
-        move    x:(r1+n1),x0
-        mpy     x0,y0,a                 ; unshifted gain
-        tst     b
-        jeq     rt5_env_gain_shifted
-        move    b1,x0
-        rep     x0
-        asr     a
-rt5_env_gain_shifted:
-        move    a1,y0                   ; output-scale gain
-        ; Quality mode always retains ymfm's exact out>>1 onward-modulation
-        ; depth. A feedback-active M1 receives a second independently scaled
-        ; product in its stage loop; the 32.780 kHz production cadence retains
-        ; enough cycles for the independently scaled feedback product.
-        move    #>RT5_MOD_GAIN_SCALE,x1
-rt5_env_gain_mod_scale:
-        move    y0,x0
-        mpy     x0,x1,a
-        move    a1,x1                   ; modulation-scale gain
-rt5_env_gain_store:
-        move    n1,a                    ; operator to channel-major index
-        move    #>rt5_env_gainmap,x0
-        add     x0,a
-        move    a1,r3
-        nop
-        movem   p:(r3),a
-        move    a1,n1
-        move    #rt5_operator_gain_base_out,r1
-        nop
-        move    y0,x:(r1+n1)
-        move    #rt5_operator_gain_base_mod,r1
-        nop
-        move    x1,x:(r1+n1)
-        ; the live pairs start AM-free; the next block's AM pass rescales
-        ; any AM-active channel from the base pairs
-        move    #rt5_operator_gain_out,r1
-        nop
-        move    y0,x:(r1+n1)
-        move    #rt5_operator_gain_mod,r1
-        nop
-        move    x1,x:(r1+n1)
-        rts
-rt5_env_gain_silent:
-        clr     b
-        move    b1,y0
-        move    #>0,x1
-        jmp     rt5_env_gain_store
+        jmp     rt5_env_scan_gain
+rt5_env_scan_release:
+        add     y0,a
+rt5_env_scan_cap:
+        cmp     y1,a
+        jlt     rt5_env_scan_store
+        jmp     rt5_env_scan_retire
 
-; Boundary transitions call the island's rate decode with the operator
-; published in the helper mailbox.
-rt5_env_transition_reload:
-        move    n2,b
-        move    b1,x:rt5_env_current
-        jmp     rt5_env_reload_op
-
-; O1 for the all-carrier algorithm. Quality mode computes the audible carrier
-; and the independently scaled feedback history as separate products. For
-; feedback level FB, history is the exact serial-depth gain divided by
-; 2^(9-FB), matching (out0+out1)>>(10-FB).
+; O1 with its self-feedback, for every algorithm. Quality mode computes the onward (or audible) product and the
+; independently scaled feedback history separately: for feedback level FB the history is the exact serial-depth gain
+; divided by 2^(9-FB), matching ymfm's (out0+out1)>>(10-FB).
+;
+; The chip runs this loop at its own 55.9 kHz. Once a codec frame it feeds back a mean over 2.3 times as long, from as
+; much further back: the wrong timbre from FB 4 on, and at 6 and 7, where a loud operator turns to noise, up to 6 dB
+; too much of it, because what lies above the codec's range folds back into it. From FB 4 on the loop therefore runs
+; RT5_FB_STEPS times a frame, each time a part of the phase step, and puts out the mean of the steps. A block that is late (rt5_render_runtime_block) takes the plain loop.
+;
+; r2 / r4 -> the channel's two-step history, the newest product in the X slot and the older one in the Y slot. The
+; pair starts at zero, and every entry agrees on the order, so an algorithm change never reorders a history.
+; rt5_render_channel parks the history shift 9-FB in n1; feedback level 0 has entries of its own
+; (rt5_feedback_write_bypass), so nothing here tests for it.
+RT5_FB_STEPS    equ 2
+RT5_FB_SHIFT    equ 5                       ; 9-FB of the lowest level with the stepped loop
+rt5_feedback_limit equ synth_opout      ; (the exact engine's scratch) the block's highest shift with that loop, or 0
+rt5_feedback_sines equ synth_opout+1
+rt5_feedback_count equ synth_opout+2    ; the channels that ran it since the last block's check
 rt5_feedback_write_carrier:
-        move    x:(r7+n7),y0            ; carrier gain; n7 is the OUT offset
-        move    y0,y:rt5_alg7_gain_ring ; first alternating gain is carrier
+        move    x:(r7+n7),y0            ; the audible gain; n7 is the OUT offset
+        move    y0,y:rt5_alg7_gain_ring ; first of the alternating gains
         move    #>RT5_MOD_GAIN_OFFSET,n7
-        nop                              ; address-register pipeline interlock
-        move    x:(r7+n7),y0            ; exact serial-depth gain
-        move    y0,a
-        rep     n1                      ; history shift 9-FB from rt5_render_channel
-        asr     a
-        move    a1,y:rt5_alg7_gain_ring+1
-        move    a1,y0                   ; first product is feedback history
+        nop                             ; address-register pipeline interlock
+        move    x:(r7+n7),y0            ; exact serial-depth gain, for the history
         move    #>RT5_OUT_GAIN_OFFSET,n7
-        move    #rt5_alg7_gain_ring,r5
-        move    #1,m5
-        move    #rt2_stage_ring,r3
-        move    l:(r7),b10
-        do      n5,rt5_feedback_write_carrier_done
-        move    x:(r2),x0 y:(r4),a      ; x0 = newer history product, a = older
-        add     x0,a x0,y:(r4)          ; out0+out1; the newer product ages into Y
-        add     b,a
-        and     y1,a1
-        move    a1,n0
-        mac     x1,y1,b
-        move    y:(r0+n0),x0
-        mpyr    x0,y0,a y:(r5)+,y0      ; history; y0 becomes carrier
-        mpyr    x0,y0,a a,x:(r2) y:(r5)+,y0 ; carrier; history enters X; y0 becomes history
-        move    a,x:(r3)+
-rt5_feedback_write_carrier_done:
-        move    b10,l:(r7)+
-        move    (r2)+
-        move    (r4)+
-        move    #>-1,m5
-        rts
-
-
-; All-topology stages for the live-SSI profile. r0 is the sine-ROM base and r7
-; walks 32 overlaid internal long phases, leaving r6/m6 untouched for the
-; interrupt. Callers preload each stage's decoded PM-adjusted increment into
-; x1 and its block gain into y0 before the jsr; rt5_render_channel parks the
-; channel's feedback-history shift in n1 for the operator-1 stages.
-; Every operator-1 stage keeps the channel's two-frame feedback history with
-; the newest product in the X slot and the older one in the Y slot: the
-; frame's sum reads both, the X word ages into Y beside that add, and the
-; new product lands in X beside the onward multiply, so the store needs no
-; instruction of its own. The pair starts at zero, and the three stages
-; agree on the order, so an algorithm change never reorders a history.
+        jmp     rt5_feedback_run
 rt5_feedback_write_x:
-        ; Feedback level 0 contributes zero self-modulation, exactly as
-        ; ymfm's (out0+out1)>>(10-FB) special-cases it, but that dispatch now
-        ; happens at register-decode time through the per-channel class entry
-        ; (rt5_feedback_write_bypass), so the stages carry no per-block test.
         move    x:(r7+n7),y0            ; exact onward serial gain
         move    y0,y:rt5_alg7_gain_ring
+rt5_feedback_run:
+        move    #rt2_stage_ring,r3
+rt5_feedback_run_at:                    ; r3 -> the output
         move    y0,a
-        rep     n1                      ; history shift 9-FB from rt5_render_channel
-        asr     a
+        rep     n1
+        asr     a               n1,b
         move    a1,y:rt5_alg7_gain_ring+1
         move    a1,y0                   ; first product is feedback history
         move    #rt5_alg7_gain_ring,r5
+        move    x:rt5_feedback_limit,x0
         move    #1,m5
-        move    #rt2_stage_ring,r3
-        move    l:(r7),b10
-        do      n5,rt5_feedback_write_x_done
+        cmp     x0,b            l:(r7),b10
+        jle     rt5_feedback_steps
+        do      n5,rt5_feedback_run_done
         move    x:(r2),x0 y:(r4),a      ; x0 = newer history product, a = older
         add     x0,a x0,y:(r4)          ; out0+out1; the newer product ages into Y
         add     b,a
@@ -976,54 +883,72 @@ rt5_feedback_write_x:
         mpyr    x0,y0,a y:(r5)+,y0      ; history product; y0 becomes the onward gain
         mpyr    x0,y0,a a,x:(r2) y:(r5)+,y0 ; onward product; history enters X
         move    a,x:(r3)+
-rt5_feedback_write_x_done:
+rt5_feedback_run_done:
+rt5_feedback_ready:
         move    b10,l:(r7)+
         move    (r2)+
         move    (r4)+
         move    #>-1,m5
         rts
-
-; Feedback-level-0 class stages: load the stage gain, advance the channel's
-; feedback pair (every later stage and the next channel's control read
-; anchor on r2/r4), and run the feedback-less twin.
-
-; Add operator 1's feedback output to an existing X modulation ring. This is
-; the reordered algorithm-2 fan-in used by the isolated command-$16 spike.
-rt5_feedback_add_x:
-        move    x:(r7+n7),y0            ; exact onward serial gain
-        move    y0,y:rt5_alg7_gain_ring
-        move    y0,a
-        rep     n1                      ; history shift 9-FB from rt5_render_channel
-        asr     a
-        move    a1,y:rt5_alg7_gain_ring+1
-        move    a1,y0
-        move    #rt5_alg7_gain_ring,r5
-        move    #1,m5
-        move    #rt2_stage_ring,r3
+rt5_feedback_steps:
+        move    x:rt5_feedback_count,a
+        move    #>1,x0
+        add     x0,a
+        move    a1,x:rt5_feedback_count
+        move    x1,a
+        asr     a               y:rt5_alg7_gain_ring,b
+        asr     b               a1,x1           ; a step of the phase
+        move    b1,y:rt5_alg7_gain_ring         ; the output is the mean of the steps
         move    l:(r7),b10
-        do      n5,rt5_feedback_add_x_done
+        jclr    #23,a0,rt5_feedback_steps_even
+        move    n5,x0                   ; half an odd step loses a unit a frame: all of them here, or O1
+        mac     x0,y1,b                 ; would drift against the other operators
+rt5_feedback_steps_even:
+        do      n5,rt5_feedback_steps_done
         move    x:(r2),x0 y:(r4),a      ; x0 = newer history product, a = older
-        add     x0,a x0,y:(r4)          ; out0+out1; the newer product ages into Y
+        add     x0,a
         add     b,a
         and     y1,a1
         move    a1,n0
         mac     x1,y1,b
         move    y:(r0+n0),x0
-        mpyr    x0,y0,a y:(r5)+,y0
-        ; The onward multiply consumes the old sine/gain pair while the
-        ; history product enters its X slot and the next history gain loads.
-        mpyr    x0,y0,a a,x:(r2) y:(r5)+,y0
-        move    x:(r3),x0
-        add     x0,a
+        mpyr    x0,y0,a         x0,x:rt5_feedback_sines ; the step's product; its sine for the mean
+        move    x:(r2),x0               ; the product before
+        add     x0,a            a,y:(r4)        ; the last step but one is the older product now
+        add     b,a
+        and     y1,a1
+        move    a1,n0
+        mac     x1,y1,b
+        move    y:(r0+n0),x0
+        mpyr    x0,y0,a         y:(r5)+,y0      ; the history's newest; y0 = the onward gain / RT5_FB_STEPS
+        mpy     x0,y0,a         a,x:(r2)        ; the output: the mean of the steps
+        move    x:rt5_feedback_sines,x0
+        macr    x0,y0,a         y:(r5)+,y0
         move    a,x:(r3)+
+rt5_feedback_steps_done:
+        jmp     rt5_feedback_ready
+
+; O1 of algorithm 2, added to O3 in the modulation ring: rendered into the ring's upper half (a segment is 32 frames
+; at most), then added.
+rt5_feedback_add_x:
+        move    x:(r7+n7),y0            ; exact onward serial gain
+        move    y0,y:rt5_alg7_gain_ring
+        move    #rt2_stage_ring+32,r3
+        jsr     rt5_feedback_run_at
+        move    #rt2_stage_ring+32,r3
+        move    #rt2_stage_ring,r5
+        do      n5,rt5_feedback_add_x_done
+        move    x:(r3)+,x0
+        move    x:(r5),a
+        add     x0,a
+        move    a,x:(r5)+
 rt5_feedback_add_x_done:
-        move    b10,l:(r7)+
-        move    (r2)+
-        move    (r4)+
-        move    #>-1,m5
         rts
 
-
+; All-topology stages for the live-SSI profile. r0 is the sine-ROM base and r7
+; walks 32 overlaid internal long phases, leaving r6/m6 untouched for the
+; interrupt. Callers preload each stage's decoded PM-adjusted increment into
+; x1 and its block gain into y0 before the jsr.
 
 ; Start or add an unmodulated operator in the internal X stage ring.
 rt5_independent_write_x:
@@ -1084,10 +1009,8 @@ rt5_serial_transform_x_done:
         rts
 
 rt5_serial_accumulate_x:
-        ; The gain rides in x0 so y0 can serve as the loop's only temporary:
-        ; the R:Y class II move then reloads the next modulation word into A
-        ; beside the ring store, one instruction fewer per frame than the
-        ; store-then-load pair. Same products, same limiter, bit-identical.
+        ; The gain rides in x0 so y0 can hold the sine. The mix word loads while the table address settles, the
+        ; product adds to it with one rounding, and the store goes in parallel with the next modulation word's load.
         move    #rt2_stage_ring,r3
         move    l:(r7),b10
         move    y0,x0
@@ -1096,11 +1019,10 @@ rt5_serial_accumulate_x:
         add     b,a
         and     y1,a1
         move    a1,n0
-        mac     x1,y1,b
+        mac     x1,y1,b         y:(r1)+,a
         move    y:(r0+n0),y0
-        mpyr    x0,y0,a y:(r1)+,y0
-        add     y0,a x:(r3)+,y0
-        move    y0,a a,y:(r5)+
+        macr    x0,y0,a
+        move    x:(r3)+,a       a,y:(r5)+
 rt5_serial_accumulate_x_done:
         move    b10,l:(r7)+
         rts
@@ -2134,6 +2056,7 @@ rt5_profile_ams_previous_done:
         move    #>$40,a                 ; $19 PM depth $40
         move    a1,x:rt5_lfo_pmd
         jsr     rt5_build_pm_multipliers
+        jsr     rt5_build_gain_tables
 
         ; Envelope bookkeeping: unity multipliers, zero addends, and an
         ; empty active list. Operators of channels 0-3 wait released for
@@ -2401,6 +2324,9 @@ rt5_initialize_pdx_right_done:
         move    a1,x:rt5_pan_left_written
         move    a1,x:rt5_pan_right_written
 
+        move    #>RT5_FB_SHIFT,a        ; the stepped feedback loop throughout: the most a block takes
+        move    a1,x:rt5_feedback_limit
+
 rt5_profile_loop_start:
         do      #DSP_RT5_PROFILE_BLOCKS,rt5_profile_blocks_done
         jsr     rt5_update_support_block
@@ -2608,6 +2534,7 @@ rt5_runtime_channels_done:
 ; write lands on the first codec frame at or after its native timestamp.
 rt5_render_runtime_block:
         jsr     rt5_update_support_block
+        jsr     rt5_feedback_pace       ; is there time for the stepped feedback loop?
         clr     a
         move    a1,y:rt5_mix_written
         move    x:rt5_pcm_present,a
@@ -2627,9 +2554,7 @@ rt5_render_runtime_block:
         sub     x0,a
         move    #>$00ffff,x0
         and     x0,a1
-        tst     a
-        jeq     rt5_render_split_block  ; due at the end clock: last frame
-        jset    #15,a1,rt5_render_split_block
+        jset    #15,a1,rt5_render_split_block ; (due at the end clock itself: the next block's start)
 rt5_runtime_whole_block:
         move    #DSP_RT5_BLOCK_FRAMES,n5
         move    #rt5_mix_ring,n6
@@ -2683,6 +2608,10 @@ rt5_native_phase_ready:
         move    x:rt5_lfo_step_tick,b1
         add     b,a
 rt5_lfo_acc_ready:
+        move    x:ym_regdata+1,b
+        jclr    #1,b1,rt5_lfo_acc_runs  ; (register 1, bit 1 holds it at zero)
+        clr     a
+rt5_lfo_acc_runs:
         move    a0,y:rt5_lfo_acc_lo
         move    a1,y:rt5_lfo_acc_hi
 
@@ -2766,6 +2695,11 @@ rt5_runtime_clock_done:
         move    a1,x:rt5_noise_lfsr
 rt5_noise_jump_skipped:
 
+        ; Advance the envelopes first: a rebuilt gain pair starts AM-free, so
+        ; the AM pass has to follow, or every operator whose envelope moves
+        ; loses its tremolo.
+        jsr     rt5_env_scan
+
         ; Derive and apply this block's true AM in the island: waveform AM
         ; byte from the LFO index, m_lfo_am = am*AMD>>7 published through
         ; rt5_block_control, one multiplier per AM sensitivity, and a
@@ -2820,17 +2754,14 @@ rt5_pm_wave_ready:
         ; Copy the 32 PM-free base increments, one XY move per operator with
         ; the store trailing the load by one so the final store consumes the
         ; cleared guard word after the 32 bases; the block PM pass then
-        ; rescales every channel with a nonzero sensitivity. Envelope levels
-        ; no longer ride this loop; the island pass below moves only
-        ; envelope-active operators.
+        ; rescales every channel with a nonzero sensitivity.
         move    #rt5_increment_base,r2
         move    #rt5_operator_increment,r7
         move    x:(r2)+,a
         do      #32,rt5_operator_update_done
         move    x:(r2)+,a       a,y:(r7)+
 rt5_operator_update_done:
-        jsr     rt5_pm_block_pass
-        jmp     rt5_env_scan
+        jmp     rt5_pm_block_pass
 
 ; Drain every due block-boundary event from the profile-local FIFO and update
 ; the real register image. Events are already ordered, so the read side pays
@@ -2917,6 +2848,9 @@ rt5_event_below_28:
         move    #>$0f,x0
         cmp     x0,a
         jeq     rt5_event_decode_noise
+        move    #>$01,x0
+        cmp     x0,a
+        jeq     rt5_event_decode_test
 rt5_decode_register_done:
         rts
 
@@ -2939,7 +2873,7 @@ rt5_service_event_done:
         move    a1,x:rt5_event_clock
         jmp     rt5_pitch_flush
 
-; Production read side for the existing rolling 32-entry queue. Writes due at
+; Production read side for the existing rolling 256-entry queue. Writes due at
 ; the current native boundary are mirrored into the exact register image and
 ; decoded into the persistent codec-rate state before this 32-frame block.
 rt5_service_transport_event:
@@ -2965,7 +2899,7 @@ rt5_service_transport_due:
         move    x:ym_queue_read_index,a
         move    #>1,x0
         add     x0,a
-        move    #>31,y0
+        move    #>DSP_RT_QUEUE_MASK,y0
         and     y0,a1
         move    a1,x:ym_queue_read_index
         move    x:ym_queue_count,a
@@ -3014,14 +2948,50 @@ rt5_apply_packed_write:
 ; feedback-history shift rides a second indexed read into n1, which no
 ; stage touches before the operator-1 stage consumes it.
 rt5_render_channel:
-        move    #>RT5_FB_SHIFT_OFFSET,n2
+        move    #>RT5_OUT_GAIN_OFFSET,n7
         move    x:(r4+n4),a
+        lua     (r7)+n7,r1              ; r1 -> the channel's gains; a carrier is O4,
+        move    #3,n1                   ; in algorithms 4-7 O2, in 5-7 O3, in 7 O1
+        move    #>RT5_FB_SHIFT_OFFSET,n2
+        move    x:(r1+n1),b
+        jclr    #18,a1,rt5_channel_heard
+        move    x:(r1)+,x1
+        move    x:(r1)+,x0
+        or      x0,b            x:(r1),x0
+        jset    #17,a1,rt5_channel_o3
+        jclr    #16,a1,rt5_channel_heard
+rt5_channel_o3:
+        or      x0,b
+        jclr    #17,a1,rt5_channel_heard
+        jclr    #16,a1,rt5_channel_heard
+        or      x1,b
+rt5_channel_heard:
+        move    #>$000400,x0            ; (below 2^-13 the chip's 14 bits are 0 too)
+        cmp     x0,b
+        jlt     rt5_channel_silent
         move    x:(r2+n2),b             ; operator-1 feedback-history shift
         move    a1,x:rt5_current_channel_control
         move    a1,r5
         move    b1,n1                   ; parked for the feedback stage
         move    #>RT5_INC_OP1_PRE,n2
         jmp     (r5)
+
+; Nothing of the channel is heard: its phases go on, n5 frames at once.
+rt5_channel_silent:
+        move    n5,x0
+        mpy     x0,y1,a         #>RT5_INC_OP1_PRE,n2
+        asr     a               #8,n1
+        lua     (r2)+n2,r1
+        move    a0,y0                   ; n5 x the frame's multiplier
+        do      #4,rt5_channel_silent_done
+        move    l:(r7),b10
+        move    y:(r1)+n1,x1
+        mac     x1,y0,b
+        move    b10,l:(r7)+
+rt5_channel_silent_done:
+        move    (r2)+
+        move    (r4)+
+        rts
 
 ; Algorithm 0: O1 -> O2 -> O3 -> O4. Each algorithm exposes the exact
 ; two-product entry plus a feedback-zero bypass head.
@@ -3178,50 +3148,117 @@ rt5_render_algorithm7_tail:
 
 ; Cold code displaced from internal P RAM by the stage loops: the envelope
 ; retirement paths, the reset entry and the command dispatch.
-rt5_env_retire_capped:
-        ; full attenuation: pin the level, silence all four gain words
-        move    x1,a
-        move    a1,x:(r1+n1)
-        move    n2,b
-        move    #>rt5_env_gainmap,x0
-        add     x0,b
-        move    b1,r3
-        nop
-        movem   p:(r3),b
-        move    b1,n1
-        move    #rt5_operator_gain_out,r1
+rt5_env_scan_decayed:
+        ; the decay reached its sustain level: keep the level, switch to D2R
+        cmp     y1,a
+        jge     rt5_env_scan_retire
+        bset    #0,b1
+        jmp     rt5_env_scan_reload
+rt5_env_scan_peak:
         clr     a
+        bclr    #0,b1
+        bset    #1,b1
+rt5_env_scan_reload:
+        move    b1,x:(r5+n5)
         move    a1,x:(r1+n1)
-        move    #rt5_operator_gain_mod,r1
-        nop
-        move    a1,x:(r1+n1)
-        move    #rt5_operator_gain_base_out,r1
-        nop
-        move    a1,x:(r1+n1)
-        move    #rt5_operator_gain_base_mod,r1
-        nop
-        move    a1,x:(r1+n1)
-        jmp     rt5_env_remove
+        move    n1,x:rt5_env_current
+        jsr     rt5_env_reload_op
+        jsr     rt5_env_gain_op
+        jsr     rt5_env_scan_pointers
+        jmp     rt5_env_scan_kept
 
-rt5_env_remove:
-        ; clear the active bit and swap the list tail into this slot
-        move    #rt5_env_state,r5
-        nop
+rt5_env_scan_retire:
+        move    y1,x:(r1+n1)            ; full attenuation: pin the level
+rt5_env_scan_still:
+        ; The level cannot move again: build the gains once more, clear the
+        ; active bit and swap the list's tail into this slot.
+        jsr     rt5_env_gain_op
         move    x:(r5+n5),a
         bclr    #3,a1
         move    a1,x:(r5+n5)
         move    x:rt5_active_count,a
         move    #>1,x0
-        sub     x0,a
+        sub     x0,a    (r4)-
         move    a1,x:rt5_active_count
         move    a1,n0
         move    #rt5_active_list,r0
-        move    y1,a
-        sub     x0,a
-        move    a1,y1                   ; the register-held end shrinks too
+        nop
         move    x:(r0+n0),b
         move    b1,x:(r4)
-        jmp     rt5_env_scan_next
+        jsr     rt5_env_scan_pointers
+        jmp     rt5_env_scan_kept
+
+rt5_env_scan_pointers:
+        move    #>rt5_level_gain,r0
+        move    #rt5_envelope_level,r1
+        move    #0,r2
+        move    #>rt5_env_b,r3
+        move    #>rt5_env_state,r5
+        move    #>rt5_tl_base,r7
+        move    #>$ffe000,x1
+        move    #>$7fe000,y1
+        rts
+
+; Rebuild both AM gain variants of the operator in N1 from its total level and
+; current envelope level, outside the envelope pass.
+rt5_env_gain_op:
+        move    #rt5_envelope_level,r1
+        nop
+        move    x:(r1+n1),x0
+rt5_env_gain_at:                        ; the same at the level x0
+        move    #>$000400,y0
+        mpy     x0,y0,a #>rt5_level_gain,x0
+        add     x0,a    n1,n3
+        move    a1,r1
+        move    #>rt5_tl_base,r3
+        move    x:(r1),x0               ; 2^(-level/64)
+        move    x:(r3+n3),y0
+        mpy     x0,y0,a #>RT5_MOD_GAIN_SCALE,x0
+        move    y:(r3+n3),r1
+        move    a1,y0                   ; output-scale gain
+        ; Quality mode always retains ymfm's exact out>>1 onward-modulation
+        ; depth. A feedback-active M1 receives a second independently scaled
+        ; product in its stage loop; the 32.780 kHz production cadence retains
+        ; enough cycles for the independently scaled feedback product.
+        mpy     x0,y0,b #32,n1          ; modulation-scale gain
+        nop
+        move    y0,x:(r1)+n1            ; the live pair starts AM-free; the next
+        move    b1,x:(r1)+n1            ; block's AM pass rescales any AM-active
+        move    y0,x:(r1)+n1            ; channel from the base pair
+        move    b1,x:(r1)
+        rts
+
+; Both tables of the gain rebuild: 2^(-level/64) from the generated 64-entry
+; fractions, an octave at a time, and every operator's gain address.
+rt5_build_gain_tables:
+        move    #>rt5_level_gain,r1
+        clr     b                       ; the octave
+        move    #>1,x1
+        do      #16,rt5_build_level_gain_done
+        move    #>rt5_env_fraction,r2
+        do      #64,rt5_build_level_octave_done
+        movem   p:(r2)+,a
+        tst     b       b1,x0
+        jeq     rt5_build_level_gain_store
+        rep     x0
+        asr     a
+        rnd     a
+rt5_build_level_gain_store:
+        move    a1,x:(r1)+
+rt5_build_level_octave_done:
+        add     x1,b
+rt5_build_level_gain_done:
+        clr     a       (r1)-
+        move    a1,x:(r1)               ; 1023 is silence
+        move    #>rt5_env_gainmap,r2
+        move    #>rt5_gain_pointer,r1
+        move    #>rt5_operator_gain_out,x0
+        do      #32,rt5_build_gain_pointer_done
+        movem   p:(r2)+,a
+        add     x0,a
+        move    a1,y:(r1)+
+rt5_build_gain_pointer_done:
+        rts
 
 start:
         movep   #1,x:m_pbc              ; enable the Falcon host port
@@ -3670,7 +3707,7 @@ command_start_mixed_render_done:
 ; While interrupt-fed buffered audio is active, accept refills, synchronous
 ; register writes, timestamped writes, clock queries, and stop.
 ssi_stream_loop:
-        jclr    #0,x:m_hsr,ssi_stream_data
+        jclr    #0,x:m_hsr,ssi_stream_idle
         movep   x:m_hrx,x1
         move    x1,x:last_command
         move    x1,a
@@ -3711,6 +3748,8 @@ ssi_stream_loop:
 ; and keep the exact stream-loop-only command timing they were scored
 ; against. Reset, stop, and a fresh realtime start all clear it.
 ssi_stream_early_accept:
+        clr     a
+        move    a1,x:rt5_repeats
         move    #>1,a
         move    a1,x:rt5_early_enable
         move    #>DSP_REPLY_OK,a
@@ -3746,6 +3785,8 @@ ssi_stream_command_error:
         move    #>DSP_REPLY_ERROR,a
         jsr     send_reply
 
+ssi_stream_idle:
+        jsr     rt5_watch_period
 ssi_stream_data:
         jmp     ssi_stream_loop
 
@@ -3852,7 +3893,7 @@ command_rt_refill_receive:
         ; before committing its staged YM burst: the 68030 can prepare the
         ; following period while event decode and rendering run, and its next
         ; command still blocks naturally until we return to the stream loop.
-        move    #>DSP_REPLY_OK,a
+        jsr     rt5_take_repeats
         jsr     send_reply
 command_rt_refill_owned:
         jsr     rt5_commit_runtime_events
@@ -3878,6 +3919,7 @@ command_rt_refill_buffer_ready:
 command_rt_refill_wait_buffer_b:
         move    #ssi_buffer_b,r1
 command_rt_refill_wait_ready:
+        jsr     rt5_watch_period
         ; The boundary wait doubles as a host-port service loop so the next
         ; period's payload becomes resident before the handoff; the loop
         ; itself lives in the $2b20 code island.
@@ -4017,7 +4059,7 @@ ym_enqueue_write:
         add     x0,a
         move    #>1,x0
         sub     x0,a
-        move    #>31,y0
+        move    #>DSP_RT_QUEUE_MASK,y0
         and     y0,a1
         move    a1,n0
         move    #ym_write_queue_times,r0
@@ -4036,7 +4078,7 @@ ym_enqueue_store:
         move    x:ym_queue_read_index,a
         move    x:ym_queue_count,x0
         add     x0,a
-        move    #>31,y0
+        move    #>DSP_RT_QUEUE_MASK,y0
         and     y0,a1
         move    a1,n0
         move    n0,n1
@@ -4088,7 +4130,7 @@ ym_apply_queued_due:
         move    x:ym_queue_read_index,a
         move    #>1,x0
         add     x0,a
-        move    #>31,y0
+        move    #>DSP_RT_QUEUE_MASK,y0
         and     y0,a1
         move    a1,x:ym_queue_read_index
         move    x:ym_queue_count,a
@@ -6169,6 +6211,7 @@ rt5_am_mult_done:
         ; raises the flag for every nonzero sensitivity it applies, the only
         ; place one can occur, so the common all-zero walk costs no memory
         ; traffic and a depth returning to zero still restores every pair.
+rt5_am_walk:                            ; (also after a write inside the block has rebuilt gains)
         clr     b
         move    b1,x:rt5_lfo_am_channel
         move    b1,x:rt5_am_engaged
@@ -6200,18 +6243,9 @@ rt5_am_walk_done:
 ; memory. TOS bulk output does not pace every word, so decoding or even doing
 ; the rolling-queue bookkeeping between event words can lose the following
 ; word when an SSI interrupt lands there. rt5_burst_events provides the
-; production staging area; r2 survives the queue append fast path.
+; production staging area.
 rt5_commit_runtime_events:
-        move    x:rt5_event_count,a
-        tst     a
-        jeq     rt5_commit_runtime_events_done
-        move    #rt5_burst_events,r2
-        do      a1,rt5_commit_runtime_events_done
-        move    x:(r2)+,x1
-        jsr     ssi_stream_write_realtime
-        nop
-rt5_commit_runtime_events_done:
-        rts
+        jmp     rt5_commit_stamped_events       ; (in the $2b20 island)
 
         org     p:$28c0
 ; Start the production-shaped codec-rate path. Host PCM remains signed
@@ -6334,6 +6368,9 @@ rt5_noise_att_clamped:
         sub     x1,a
         rep     #9
         asl     a
+        move    x:rt5_noise_share,y0
+        move    a1,x0
+        mpyr    x0,y0,a
         move    a1,x:rt5_noise_gain
 
         ; loop registers: y1 = LFSR, b = latch counter, x0 = threshold,
@@ -6476,7 +6513,7 @@ rt5_event_decode_noise:
         asr     b
         move    b0,a
         jclr    #7,y1,rt5_noise_decode_off
-        move    a1,x:rt5_noise_threshold
+        jsr     rt5_noise_set
         move    #>31,b
         move    b1,x:rt5_env_current
         move    b1,n1
@@ -6583,7 +6620,7 @@ rt5_split_segment_loop:
 rt5_split_head_ahead:
         move    x:rt5_seg_adv,b
         cmp     b,a
-        jgt     rt5_split_render        ; lands in a later block
+        jge     rt5_split_render        ; lands in a later block
         move    a1,y1                   ; head offset in native samples
         move    x:rt5_seg_start,a
         move    a1,r1                   ; walking frame cursor
@@ -6670,6 +6707,11 @@ rt5_split_drain:
         jsr     rt5_service_transport_event
         move    x:rt5_seg_clock_hold,a
         move    a1,x:ssi_native_sample_count
+        move    x:rt5_am_engaged,a
+        tst     a
+        jeq     rt5_split_am_ready
+        jsr     rt5_am_walk
+rt5_split_am_ready:
         move    #rt5_increment_base,r2
         move    #rt5_operator_increment,r7
         move    x:(r2)+,a
@@ -6737,7 +6779,7 @@ ym_clock_timers_done:
 
         ; Keep the cold exact global-clock helpers out of the bounded low-P
         ; region now shared with the production codec-rate control path.
-        org     p:$25e0
+        org     p:$25e8
         ym_lfo_code
 
 ; -----------------------------------------------------------------------------
@@ -6765,6 +6807,7 @@ ym_clock_timers_done:
 ; envelopes while phase and feedback begin at reset.
 rt5_initialize_runtime:
         jsr     rt5_build_pm_multipliers
+        jsr     rt5_build_gain_tables
         clr     b
         move    #rt5_phase,r4
         do      #32,rt5_runtime_clear_phase_done
@@ -6840,6 +6883,9 @@ rt5_runtime_env_a_done:
         move    a1,x:(r2)+
 rt5_runtime_env_arrays_done:
         move    a1,x:rt5_active_count
+        move    a1,x:rt5_event_offset
+        move    #>DSP_RT5_BLOCK_FRAMES,a
+        move    a1,x:rt5_seg_start      ; no write inside a block yet
         move    #rt5_env_state,r1
         move    #>4,a                   ; released, inactive, unkeyed
         do      #32,rt5_runtime_env_state_done
@@ -7577,19 +7623,27 @@ rt5_env_reload_decay:
         move    #rt5_env_target,r2
         nop
         move    a1,x:(r2+n2)
+        ; D1L = 0: the chip has no first decay (it is at the level already)
+        ; and goes straight to D2R; a block of D1R would leave the note low
+        tst     a
+        jne     rt5_env_reload_decay_tables
+        move    x:(r5+n5),b
+        bset    #0,b1
+        move    b1,x:(r5+n5)
+        jmp     rt5_env_reload_op
 rt5_env_reload_decay_tables:
         move    x:rt5_env_rate,b
         move    #>rt5_decay_step,x0
         add     x0,b
         move    b1,r3
-        move    #>$7fffff,a
-        move    #0,r2
-        nop
-        move    a1,y:(r2+n2)
-        movem   p:(r3),a
         move    #rt5_env_b,r2
         nop
-        move    a1,y:(r2+n2)
+        movem   p:(r3),x0
+        move    x0,y:(r2+n2)
+        jsr     rt5_env_lead            ; a decay has no multiplier: its word
+        move    #0,r2                   ; holds the way to the mean power
+        nop
+        move    b1,y:(r2+n2)
         rts
 
 ; Append rt5_env_current to the active list unless its active bit is set.
@@ -7648,13 +7702,7 @@ rt5_env_key_event:
         move    x:rt5_env_rate,a
         move    #>62,x0
         cmp     x0,a
-        jlt     rt5_env_key_next
-        move    x:rt5_env_current,b     ; instant attack at rates 62-63
-        move    b1,n1
-        move    #rt5_envelope_level,r1
-        nop
-        clr     a
-        move    a1,x:(r1+n1)
+        jge     rt5_env_key_instant
         jmp     rt5_env_key_next
 rt5_env_key_off:
         move    x:rt5_env_current,b
@@ -7670,6 +7718,7 @@ rt5_env_key_off:
         move    b1,x:(r5+n5)
         jsr     rt5_env_activate_op
         jsr     rt5_env_reload_op
+        jsr     rt5_env_key_partial
 rt5_env_key_next:
         move    x:rt5_env_current,a
         move    #>8,x0
@@ -7792,47 +7841,7 @@ rt5_env_tl_gain:
 ; island's tail gap below the phys $2b00 arrays.
         org     p:$2ad0
 ssi_stream_write_realtime:
-        move    x:ym_queue_count,a
-        move    #>32,x0
-        cmp     x0,a
-        jlt     ssi_stream_write_defer
-        ; Full queue: drain what is due, then store or apply the new write.
-        ; The decoders behind the drain scratch r2, which the burst commit
-        ; (rt5_commit_runtime_events) is walking through its staged events,
-        ; so r2 is parked across this path; a burst longer than the queue
-        ; used to lose every event after the 32nd to a stale walker.
-        move    r2,x:ym_queue_saved_r2
-        move    x1,x:ym_queue_timestamp
-        jsr     rt5_service_transport_event
-        move    x:ym_queue_timestamp,x1
-        move    x:ym_queue_count,a
-        move    #>32,x0
-        cmp     x0,a
-        jlt     ssi_stream_write_restore_defer
-        jsr     rt5_apply_packed_write  ; queue held only future entries:
-        move    x:ym_queue_saved_r2,r2  ; apply immediately as before
-        rts
-ssi_stream_write_restore_defer:
-        move    x:ym_queue_saved_r2,r2
-ssi_stream_write_defer:
-        move    x:ym_queue_read_index,a
-        move    x:ym_queue_count,x0
-        add     x0,a
-        move    #>31,y0
-        and     y0,a1
-        move    a1,n0
-        move    n0,n1
-        move    #ym_write_queue_times,r0
-        move    #ym_write_queue_commands,r1
-        nop
-        move    x:ssi_native_sample_count,a
-        move    a1,x:(r0+n0)
-        move    x1,x:(r1+n1)
-        move    x:ym_queue_count,a
-        move    #>1,x0
-        add     x0,a
-        move    a1,x:ym_queue_count
-        rts
+        jmp     rt5_queue_write                 ; (in the $2b20 island)
 
 
         ; Generated program-memory noise jump tables and external-Y exact
@@ -8139,7 +8148,7 @@ command_rt_refill_early_ack:
         move    a1,x:rt5_pending_switched
 command_rt_refill_early_ack_data:
         jclr    #1,x:m_hsr,command_rt_refill_early_ack
-        move    #>DSP_REPLY_OK,a
+        jsr     rt5_take_repeats
         movep   a1,x:m_htx
         move    x:rt5_pending_switched,a
         tst     a
@@ -8199,6 +8208,37 @@ rt5_perform_handoff_even:
         move    #>DSP_RT_MIX_FRAME_COUNT,x0
         add     x0,a
         move    a1,x:ssi_frame_count
+        clr     a
+        move    a1,x:rt5_played
+        rts
+
+; Count the periods that play again because the next one is not ready: the word
+; being played went backwards without a handoff. Called at every block, before
+; the boundary wait, and while a late host's payload is awaited.
+; Scratches a and x0; leaves the word being played in x:rt5_played.
+rt5_watch_period:
+        move    r6,a
+        move    #>$3ff,x0
+        and     x0,a            x:rt5_played,x0
+        cmp     x0,a            a1,x:rt5_played
+        jge     rt5_watch_period_done
+        move    x:rt5_repeats,a
+        move    #>1,x0
+        add     x0,a
+        move    a1,x:rt5_repeats
+rt5_watch_period_done:
+        rts
+
+; The answer to a refill, a1: DSP_REPLY_OK, or for the production player (the
+; early-accept option) how many periods played again since the last answer, so
+; its sequencer can leave out as many and keep the tempo.
+rt5_take_repeats:
+        move    x:rt5_early_enable,a
+        tst     a               #0,x0
+        jeq     rt5_take_repeats_done
+        move    x:rt5_repeats,a
+rt5_take_repeats_done:
+        move    x0,x:rt5_repeats
         rts
 
 ; Boundary-aware twin of rt5_receive_runtime_pcm for the early path: every
@@ -8949,5 +8989,298 @@ rt5_pm_channels_done:
         move    x:rt5_pm_saved_n4,n4
 rt5_pm_block_done:
         rts
+
+
+; An instant attack (rates 62-63): the note is at full level now, and its
+; decay begins here, not at the next block.
+rt5_env_key_instant:
+        move    x:rt5_env_current,b
+        move    b1,n1
+        move    b1,n5
+        move    #rt5_envelope_level,r1
+        move    #rt5_env_state,r5
+        clr     a
+        move    a1,x:(r1+n1)
+        move    x:(r5+n5),b
+        bclr    #0,b1
+        bset    #1,b1
+        move    b1,x:(r5+n5)
+        jsr     rt5_env_reload_op
+        jsr     rt5_env_key_partial
+        jmp     rt5_env_key_next
+
+; A key event inside a block: the decay of operator rt5_env_current (n5) over
+; the block's remaining frames, and its gain at their mean power. At a block's
+; start (the last block left rt5_seg_start at its end) the envelope pass is
+; still to come; a rate too slow to matter waits for the next one.
+rt5_env_key_partial:
+        move    x:rt5_env_current,x0
+        move    x0,n1
+        move    x0,n2
+        move    x0,n5
+        move    #rt5_envelope_level,r1
+        move    #0,r2
+        move    #>DSP_RT5_BLOCK_FRAMES,a
+        move    y:(r2+n2),b
+        tst     b       x:rt5_seg_start,x0
+        jeq     rt5_env_gain_op
+        sub     x0,a
+        jle     rt5_env_gain_op
+        move    a1,x0
+        move    #rt5_env_b,r2
+        move    #>$010000,y0
+        mpy     x0,y0,a                 ; frames/64 as a fraction, in a0
+        move    a0,x0
+        move    y:(r2+n2),y0            ; the decay of a whole block
+        mpy     x0,y0,a
+        asl     a
+        move    a1,x0
+        jsr     rt5_env_lead
+        move    x:(r1+n1),y0
+        add     y0,a
+        neg     b
+        add     a,b                     ; the level of the mean power
+        ; the first decay ends at its sustain level, the others at silence
+        move    #>$7fe000,x0
+        move    #rt5_env_state,r5
+        move    #rt5_env_target,r2
+        move    x:(r5+n5),y0
+        jclr    #1,y0,rt5_env_partial_limit
+        jset    #0,y0,rt5_env_partial_limit
+        move    x:(r2+n2),x0
+rt5_env_partial_limit:
+        cmp     x0,a
+        jlt     rt5_env_partial_store
+        tfr     x0,a
+rt5_env_partial_store:
+        move    a1,x:(r1+n1)
+        cmp     a,b
+        jle     rt5_env_partial_gain
+        tfr     a,b
+rt5_env_partial_gain:
+        move    b1,x0
+        jmp     rt5_env_gain_at
+
+; Register $01, bit 1: the LFO starts over (rt5_lfo_acc_ready holds it at zero until the bit is cleared).
+rt5_event_decode_test:
+        jclr    #1,y1,rt5_event_decode_test_done
+        clr     a
+        move    a1,y:rt5_lfo_acc_lo
+        move    a1,y:rt5_lfo_acc_hi
+rt5_event_decode_test_done:
+        rts
+
+; The noise's latch period a (and x1: in half native samples). The chip's noise
+; reaches 31 kHz; stepped at the codec's rate all of its power lands below 16
+; kHz, 2.8 dB too much at the shortest periods. The table is the square root of
+; the power ymfm's noise has below the codec's Nyquist frequency.
+rt5_noise_set:
+        move    a1,x:rt5_noise_threshold
+        move    #>8,x0
+        move    x1,a
+        cmp     x0,a
+        jle     rt5_noise_set_short
+        move    x0,a
+rt5_noise_set_short:
+        move    #>rt5_noise_shares-1,x0
+        add     x0,a
+        move    a1,r1
+        nop
+        movem   p:(r1),a
+        move    a1,x:rt5_noise_share
+        rts
+rt5_noise_shares:
+        dc      $5cbf09,$5cbf09,$6de529,$757441,$792981,$7b8d4e,$7b45f3,$7b07e1
+
+; How far (b) the end of a decay by x0 lies below its mean power, in the
+; level's 10.13 units: with d = the decay in 3/32 dB steps the mean of
+; 2^(-d/32) over it is within 0.05 dB of d*(0.5 + 0.85*d/1024) above the end.
+; Below two steps (0.2 dB) it is left out.
+rt5_env_lead:
+        move    x0,b
+        move    #>$004000,y0
+        cmp     y0,b
+        jlt     rt5_env_lead_none
+        move    #>$6ccccd,y0
+        mpyr    x0,y0,b
+        move    #>$400000,y0
+        add     y0,b
+        move    b1,y0
+        mpyr    x0,y0,b
+        rts
+rt5_env_lead_none:
+        clr     b
+        rts
+
+; The staged writes of a realtime payload into the rolling queue, each at the start of the 32-frame block its top byte
+; names (0-15, nondecreasing; the player's sequencer tick lands on it): the block's first native sample, so its support pass applies the write and no block is
+; split. The block starts follow the support pass's DDA from the current phase: 61 native samples a block, 62 when the
+; phase passes 1007.
+rt5_commit_stamped_events:
+        move    x:rt5_event_count,a
+        tst     a
+        jeq     rt5_commit_stamped_done
+        clr     a                       ; the blocks' offsets from the period's start
+        move    x:rt5_native_phase,b
+        move    #rt5_block_offset,r4
+        move    #>DSP_RT_BLOCK_NATIVE_REMAINDER,x1
+        move    #>DSP_RT_NATIVE_DENOMINATOR,x0
+        move    #>DSP_RT_BLOCK_NATIVE_BASE,y0
+        move    #>1,y1
+        do      #DSP_RT_MIX_BLOCK_COUNT,rt5_commit_stamped_blocks
+        move    a1,x:(r4)+
+        add     y0,a
+        add     x1,b
+        cmp     x0,b
+        jlt     rt5_commit_stamped_nocarry
+        sub     x0,b
+        add     y1,a
+rt5_commit_stamped_nocarry:
+        nop
+rt5_commit_stamped_blocks:
+        move    x:rt5_event_count,a
+        move    #rt5_burst_events,r2    ; (survives the queue append)
+        do      a1,rt5_commit_stamped_loop
+        move    x:(r2)+,x1
+        move    x1,a
+        rep     #16
+        lsr     a                       ; the block
+        move    #>15,x0
+        and     x0,a1
+        move    #>rt5_block_offset,x0
+        add     x0,a
+        move    a1,r4
+        nop
+        move    x:(r4),a
+        move    a1,x:rt5_event_offset
+        jsr     rt5_queue_write
+        nop
+rt5_commit_stamped_loop:
+        clr     a
+        move    a1,x:rt5_event_offset
+rt5_commit_stamped_done:
+        rts
+
+; Append the write x1 to the rolling queue, rt5_event_offset native samples from now (0 but for payloads).
+rt5_queue_write:
+        move    x:ym_queue_count,a
+        move    #>DSP_RT_QUEUE_SIZE,x0
+        cmp     x0,a
+        jlt     rt5_queue_write_defer
+        ; Full queue: drain what is due, then store or apply the new write.
+        ; The decoders behind the drain scratch r2, which the burst commit
+        ; is walking through its staged events, so r2 is parked across this
+        ; path.
+        move    r2,x:ym_queue_saved_r2
+        move    x1,x:ym_queue_timestamp
+        jsr     rt5_service_transport_event
+        move    x:ym_queue_timestamp,x1
+        move    x:ym_queue_count,a
+        move    #>DSP_RT_QUEUE_SIZE,x0
+        cmp     x0,a
+        jlt     rt5_queue_write_restore_defer
+        jsr     rt5_apply_packed_write  ; queue held only future entries:
+        move    x:ym_queue_saved_r2,r2  ; apply immediately as before
+        rts
+rt5_queue_write_restore_defer:
+        move    x:ym_queue_saved_r2,r2
+rt5_queue_write_defer:
+        move    x:ym_queue_read_index,a
+        move    x:ym_queue_count,x0
+        add     x0,a
+        move    #>DSP_RT_QUEUE_MASK,y0
+        and     y0,a1
+        move    a1,n0
+        move    n0,n1
+        move    #ym_write_queue_times,r0
+        move    #ym_write_queue_commands,r1
+        nop
+        move    x:ssi_native_sample_count,a
+        move    x:rt5_event_offset,x0
+        add     x0,a
+        move    #>$00ffff,x0
+        and     x0,a1
+        move    a1,x:(r0+n0)
+        move    x1,x:(r1+n1)
+        move    x:ym_queue_count,a
+        move    #>1,x0
+        add     x0,a
+        move    a1,x:ym_queue_count
+        rts
+
+; Is there time for operator 1's stepped loop in this block? The period being
+; played is at word r6 & $3ff, and this one has 1024 - (the output pointer &
+; $3ff) words left to render. It would be done at
+;       played + blocks left * a plain block + 6 * writes queued + 9,
+; 6 words being what a note's writes take apiece and 9 what the stepped loop
+; adds to a block of eight channels. A plain block is the last one's time less
+; a word for every channel that ran stepped, unless writes fell into it. With
+; samples the next payload needs 136 words more at the end.
+rt5_feedback_pace:
+        jsr     rt5_watch_period
+        move    x:rt5_played,y0                 ; the words played
+        move    #>$3ff,x1
+        move    x:rt5_runtime_output,b
+        and     x1,b                            ; the words rendered
+        move    x:ym_queue_count,y1
+        jeq     rt5_pace_ready                  ; (the period's first block: the wait came before it)
+        move    x:rt5_block_queue,x0
+        tfr     y1,a
+        cmp     x0,a            x:rt5_block_time,x0
+        jne     rt5_pace_ready
+        tfr     y0,a            #>1024,x1
+        sub     x0,a            x:rt5_feedback_count,x0
+        jpl     rt5_pace_timed
+        add     x1,a                            ; (over the end of the period being played)
+rt5_pace_timed:
+        sub     x0,a            #>127,x0
+        cmp     x0,a            #>$008000,x1
+        tgt     x0,a
+        move    a1,x0
+        mpy     x0,x1,a
+        move    a0,x:rt5_block_pace             ; words * 2^16
+rt5_pace_ready:
+        move    y0,x:rt5_block_time
+        move    y1,x:rt5_block_queue
+        move    #>1024,a
+        sub     b,a             x:rt5_block_pace,x1
+        move    a1,x0
+        mpy     x0,x1,a         #>3,x0          ; blocks left (of 64 words) * the pace / 2
+        asl     a
+        mpy     x0,y1,b         #>991,x1
+        add     y0,a            b0,x0
+        add     x0,a            x:rt5_pcm_present,b
+        tst     b               #>855,x0
+        tne     x0,b
+        teq     x1,b
+        cmp     b,a             #>RT5_FB_SHIFT,y0
+        jle     rt5_feedback_limited
+        move    #0,y0
+rt5_feedback_limited:
+        move    y0,x:rt5_feedback_limit
+        clr     a
+        move    a1,x:rt5_feedback_count
+        rts
+
+        org     x:$3000
+; Up to DSP_RT_QUEUE_SIZE exact register events on the rolling 16-bit native-sample clock.
+ym_write_queue_times:
+        ds      DSP_RT_QUEUE_SIZE
+ym_write_queue_commands:
+        ds      DSP_RT_QUEUE_SIZE
+rt5_event_offset:
+        ds      1
+rt5_played:
+        ds      1                       ; the word being played, of 1024 (rt5_watch_period)
+rt5_repeats:
+        ds      1                       ; periods played again since the last answer
+rt5_block_time:
+        ds      1                       ; the word played when the last block began
+rt5_block_pace:
+        ds      1                       ; the words a block with the plain feedback loop takes, * 2^16
+rt5_block_queue:
+        ds      1                       ; the writes that were still queued then
+rt5_block_offset:
+        ds      DSP_RT_MIX_BLOCK_COUNT
 
         end

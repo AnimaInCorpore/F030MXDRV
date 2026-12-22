@@ -83,13 +83,14 @@ The oracle also emits an independent projection under
 phase, ADSR, LFO, noise, and ordered-write state, but renders operator topology
 only once per codec frame, keeps the logical 1024-step waveform phase the
 DSP's generated sine table also has, and advances its own feedback history at
-the codec rate. It then applies the channel algorithms, panning, noise substitution,
+the codec rate, in one step a frame up to level 3 and in two from level 4 on,
+as the kernel does. It then applies the channel algorithms, panning, noise substitution,
 and YM3012 round trip independently of ymfm's native-rate channel output.
 
 This isolates the chosen synthesis-rate/timbre compromise from control-state
 implementation errors. The checked projection has zero pitch/control drift,
-algorithm spectral cosine from 0.7955 to 1.0000, normalized log-spectrum RMSE
-from 1.62 to 8.53 dB, and RMS energy ratios from 0.985 to 1.019; the
+algorithm spectral cosine from 0.7994 to 1.0000, normalized log-spectrum RMSE
+from 0.60 to 8.24 dB, and RMS energy ratios from 0.994 to 1.023; the
 feedback-free scenarios now match the exact reference outright. Its generated
 `comparison-report.txt` is a build gate. It is not a substitute for capturing
 the eventual DSP implementation, because it deliberately borrows exact
@@ -114,15 +115,15 @@ passing an existing capture directory to `make compare-realtime`.
 automatically. Candidate vectors land under `build/capture/vectors/`; the
 final report is `build/reference/ym2151-realtime-comparison.txt`. For
 each scenario the harness compiles the exact trace into a `CAPTURE.SCN`
-(every scenario fits the 32-entry FIFO ring and its 32,767-sample horizon),
+(every scenario fits the 256-entry FIFO ring and its 32,767-sample horizon),
 which switches the TTP's no-argument launch into capture mode: reset, queue
 every write through the real rolling FIFO, then start and refill the
-protocol-v24 realtime stream with silent PCM. Hatari debugger breakpoints
+realtime stream with silent PCM. Hatari debugger breakpoints
 dump the rt5 phase accumulators, envelope state and block coefficients,
 LFO/noise/timer scalars, and native clock at every 32-frame block entry, and
 both SSI buffers after each completed 512-frame transaction; explicit
-post-render symbols anchor buffer completion because protocol v24 acknowledges
-host-buffer ownership before the DSP finishes rendering.
+post-render symbols anchor buffer completion because the DSP acknowledges
+host-buffer ownership before it finishes rendering.
 
 Reconstruction refuses to guess: the dumped native clock must match the
 1920:1007 DDA at every boundary, consecutive LFSR dumps must be exactly 32
@@ -222,7 +223,7 @@ The comparator enforces these boundaries:
 | pitch | at most 20 ppm long-term drift between least-squares phase rates and less than one codec frame of phase error |
 | envelope | mean attenuation error at most 24/1023, correlation at least 0.95, state transitions within 32 frames |
 | LFO | AM range within 25%, dominant-rate error at most one FFT bin, spectral cosine at least 0.90 |
-| noise | transition-rate error at most 3% (exact reference for fast noise; decoded 8-native-sample expectation for slow noise), state-spectrum cosine at least 0.70 |
+| noise | transition-rate error at most 3% (exact reference for fast noise; decoded 8-native-sample expectation for slow noise), state-spectrum cosine at least 0.70; one-sided noise within 0.80-1.25x of the reference's level, times √(32,780/62,500) for the DSP, because the reference folds the noise above the codec's range back into it and the kernel leaves it out |
 | model feedback and algorithms vs exact | spectral cosine at least 0.70, log-spectrum RMSE at most 12 dB, RMS energy within 0.20-5.0x |
 | DSP feedback and algorithms vs model | spectral cosine at least 0.60, log-spectrum RMSE at most 14 dB, RMS energy vs exact within 0.20-5.0x |
 

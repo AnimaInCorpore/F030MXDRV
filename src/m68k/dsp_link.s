@@ -8,11 +8,14 @@
         global  dsp_refill_mixed_audio
         global  dsp_start_realtime_audio
         global  dsp_refill_realtime_audio
+        global  dsp_prepare_realtime_start
+        global  dsp_send_realtime_audio
         global  dsp_rt_submit
         global  dsp_rt_submit_poll
         global  dsp_rt_submit_poll_irq
         global  dsp_rt_submit_wait
         global  dsp_stage_reply
+        global  dsp_stage_repeats
 
 DSP_MIX_TRANSFER_WORDS equ   1+DSP_MIX_FRAME_COUNT*2
 
@@ -210,7 +213,7 @@ dsp_stage_poll_body:
         lsl.l   #8,d0
         move.b  DSP_HOST_DATA+3,d0
         cmpi.l  #DSP_REPLY_BLOCK_READY,d0
-        bne.s   dsp_stage_poll_bad
+        bne     dsp_stage_poll_bad
         movea.l dsp_stage_base,a0
         addq.l  #4,a0
         move.l  dsp_stage_count,d1
@@ -229,6 +232,13 @@ dsp_stage_poll_ack:
         move.b  DSP_HOST_DATA+2,d0
         lsl.l   #8,d0
         move.b  DSP_HOST_DATA+3,d0
+        ; Accepted: the answer counts the periods that played again since the
+        ; last one, because the DSP or this side was late (DSP_REPLY_OK = none).
+        cmpi.l  #DSP_REPEATS_MAX,d0
+        bhi.s   dsp_stage_poll_accepted
+        add.w   d0,dsp_stage_repeats
+        move.l  #DSP_REPLY_OK,d0
+dsp_stage_poll_accepted:
         move.l  d0,dsp_stage_reply
         tst.b   dsp_stage_queued
         beq.s   dsp_stage_poll_drained
@@ -310,25 +320,41 @@ dsp_refill_mixed_audio:
 ; count, the ordered packed writes accumulated by the sequencer pump, then a
 ; mono PCM pan header and 512 samples.
 dsp_start_realtime_audio:
-        move.l  d5,-(sp)
-        move.l  #DSP_CMD_START_RT_MIXED,d0
-        bra     dsp_render_realtime_audio
+        bsr     dsp_prepare_realtime_start
+        tst.l   d0
+        beq     dsp_send_realtime_audio
+        rts
 
 dsp_refill_realtime_audio:
-        move.l  d5,-(sp)
         move.l  #DSP_CMD_REFILL_RT_MIXED,d0
+        bsr     dsp_prepare_realtime_audio
+        tst.l   d0
+        beq     dsp_send_realtime_audio
+        rts
 
-dsp_render_realtime_audio:
+; The two halves of the start: a player that prepares the second period before
+; it sends the first has it ready when SSI starts.
+; out: d0.l = 0, or -1 after a batch overflow report
+dsp_prepare_realtime_start:
+        move.l  #DSP_CMD_START_RT_MIXED,d0
+dsp_prepare_realtime_audio:
+        move.l  d5,-(sp)
         move.l  d0,dsp_mixed_words
         lea     dsp_mixed_words+4,a3
         bsr     mxdrv_ym_batch_copy
         tst.l   d0
-        bne     dsp_send_realtime_done
+        bne     dsp_prepare_realtime_done
         move.l  d5,-(sp)
         bsr     mxdrv_pdx_mix_block
+        add.l   (sp)+,d0               ; pan word plus any sample words
+        move.l  d0,dsp_mixed_count
+        moveq   #0,d0
+dsp_prepare_realtime_done:
         move.l  (sp)+,d5
-        add.l   d0,d5                  ; pan word plus any sample words
+        rts
 
+; out: d0.l = DSP reply
+dsp_send_realtime_audio:
         move.l  dsp_mixed_words,d0
         bsr     dsp_exchange
         VBH
@@ -336,15 +362,14 @@ dsp_render_realtime_audio:
         bne     dsp_send_realtime_done
         clr.l   dsp_mixed_reply
         movem.l d3/a3,-(sp)
-        VBV     vb_txt_blockwords,d5
+        move.l  dsp_mixed_count,d3
+        VBV     vb_txt_blockwords,d3
         lea     dsp_mixed_words+4,a3
-        move.l  d5,d3
         bsr     dsp_blast_paced
         move.l  d0,dsp_mixed_reply
         movem.l (sp)+,d3/a3
         move.l  dsp_mixed_reply,d0
 dsp_send_realtime_done:
-        move.l  (sp)+,d5
         rts
 
 dsp_render_mixed_audio:
@@ -399,6 +424,8 @@ dsp_mixed_words:
 dsp_mixed_words_end:
 dsp_mixed_reply:
         ds.l    1
+dsp_mixed_count:
+        ds.l    1
 dsp_blast_ptr:
         ds.l    1
 dsp_blast_count:
@@ -415,6 +442,8 @@ dsp_stage_qcount:
         ds.l    1
 dsp_stage_reply:
         ds.l    1                       ; loader-zeroed BSS = DSP_REPLY_OK
+dsp_stage_repeats:
+        ds.w    1                       ; periods the sequencer still has to leave out
 dsp_stage_posted:
         ds.b    1
 dsp_stage_queued:

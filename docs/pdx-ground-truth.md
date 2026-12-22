@@ -50,6 +50,32 @@ drift. The DSP applies a two-tap filter while expanding the host stream, which
 attenuates the strongest zero-order images without spending the 68030 refill
 budget on per-frame interpolation.
 
+The chip holds each sample until the next, and its steps fall between codec
+frames. The production mixer therefore builds the first frame of a sample from
+the sample before it and the new one, each by the part of the frame it holds
+(`PDX_STEPPED_PASS`, the phase over the rate from a table, one multiply a
+sample). Moved to the next whole frame, as before 2026-12-22, a step came up to
+30.5 us late, each by another amount, which is noise the chip does not make. In
+a simulation against the band-limited held waveform (voice-like material, 15.625
+and 7.8125 kHz):
+
+| band | noise before | now |
+| --- | ---: | ---: |
+| 300 Hz-1 kHz | -33 dB | -58 dB |
+| 1-3 kHz | -30 dB | -44 dB |
+| 3-6 kHz | -28 dB | -40 dB |
+
+The level at 6-12 kHz is 0.8-0.9 dB lower. The step costs the 68030 roughly 7%
+of a period for a voice at 15.625 kHz (counted from the instructions, not
+profiled), so it is made while one or two voices sound
+(`PDX_STEPPED_VOICES`); with more, and for a voice decoded live because the
+cache did not fit, steps stay on whole frames. In calibrated Hatari at 16 MHz
+the synthetic songs with up to seven FM channels and two PCM8 voices have no
+repeated period, as before, and the deliberately overloaded one repeats as many
+as before (114 of 250 handoffs). The words sent to the DSP were compared with
+the formula for all five rates and seven gains: equal within the rounding. The
+scalar mixer behind the exact conformance path is unchanged.
+
 PCM8 volume codes 0 through 15 map from -16 dB through +14 dB in 2 dB steps;
 code 8 is unity. The mixer uses signed Q12 gains, sums all eight voices, and
 saturates the result to 16 bits. PCM8 pan is common hardware state rather than
@@ -64,7 +90,7 @@ bounds against that vector.
 ## Current implementation
 
 `src/m68k/pdx.s` provides validated lookup plus the eight-voice host mixer. It
-renders 512 Falcon codec frames for each protocol-v24 realtime transaction.
+renders 512 Falcon codec frames for each realtime transaction.
 The production mixer walks active voices outside the frame loop, emitting one
 signed mono block plus the common PCM8 pan. The DSP expands it into planar
 24-bit accumulators, filters PDX, adds 16 32-frame FM blocks, saturates to the

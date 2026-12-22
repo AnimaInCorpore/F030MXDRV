@@ -128,8 +128,8 @@ whole-period boundary. Buffer pointers use `r6/r7`; the phase-cache loop owns
 `r4`, so sharing that register would displace the refill position during every
 YM sample.
 
-Protocol v24 implements the event shape with a rolling clock. A refillable
-32-entry ring FIFO stores an absolute 16-bit native-sample time beside each
+The kernel implements the event shape with a rolling clock. A refillable
+ring FIFO (256 entries since v26) stores an absolute 16-bit native-sample time beside each
 packed register write. Entries must be in nondecreasing modular order and
 within the 32,767-sample future horizon; all writes due at a boundary are
 applied before clocking that YM sample. FIFO and clock-query transactions are
@@ -140,11 +140,12 @@ restarting at zero.
 
 Protocol commands `$18` and `$19` use the integrated command-`$17` block kernel
 for normal playback while preserving commands `$11`/`$13` as the exact
-conformance stream. Each realtime transaction transfers a count and up to 64
-ordered YM writes, the common PCM8 pan, and 512 signed mono PDX frames. The
+conformance stream. Each realtime transaction transfers a count and up to 224
+ordered YM writes, each with the number of its 32-frame block, the common PCM8 pan, and 512 signed mono PDX frames. The
 DSP stages the writes without decoding them while TOS performs its unpaced
-bulk transfer, queues them at the current rolling timestamp after the PCM has
-arrived, and expands each mono sample by eight bits into the selected planar
+bulk transfer. Once the PCM has arrived it queues each write at the first native
+sample of the block it names (until protocol v26 all of them at the period's
+start) and expands each mono sample by eight bits into the selected planar
 24-bit accumulator(s). The receive path applies a two-tap
 `(current+previous)/2` PCM reconstruction filter, then renders 16 32-frame FM
 blocks into the inactive 1024-word interleaved SSI buffer. Quality playback
@@ -206,12 +207,13 @@ alternate at zero instruction cost. The stage costs two instructions per
 frame over the standard loop with every access internal, and only
 algorithm-7 channels with nonzero feedback pay it.
 
-The production block boundary drains the real 32-entry transport FIFO and uses
+The production block boundary drains the real 256-entry transport FIFO and uses
 the same register decoder for direct live writes. Algorithm/pan, TL, KC/KF,
 MUL, key edges, envelope rates, LFO, and timers update persistent state. The
 1920:1007 DDA advances successive 512-frame buffers to native clocks 976,
-1952, and 2928 without drift. An event landing inside a 32-frame block splits
-that block into ordered segments and takes effect on its first codec frame.
+1952, and 2928 without drift. A write queued with command `$0e` that lands inside a 32-frame block splits
+that block into ordered segments and takes effect on its first codec frame;
+a payload's writes always land on a block's start.
 DT1/DT2 pitch offsets and channel-7 noise frequency/output substitution are
 decoded by the production kernel. The Hatari smoke gate renders three buffers,
 checks 1536 prepared frames, and pins the first attack buffer checksum to
@@ -464,7 +466,7 @@ fill — so no noise-table words occupy the bounded P-memory image. Cleanup
 disables SSI, reads SSISR and writes TX to clear a latched underrun,
 restores the external Y map, and rebuilds the exact phase cache, including
 the internal-Y frequency-cache words the decoded multiplier/increment arrays
-overlay. The deterministic reply is `$b9f2c1`; it folds in one main-stream
+overlay. The deterministic reply is `$21ef90`; it folds in one main-stream
 code address, so it moves whenever that code shifts.
 
 ### The 1024-step sine and the internal-P stage loops
@@ -489,7 +491,8 @@ directly after the envelope pass and ending at `P:$01ee`; an assembler check
 fails the build if they pass `$0200`. They displaced the cold command loop
 and the two rare envelope retirement paths, which now sit in the external
 main stream. The PDX stream reads inside two of those loops stopped paying
-the same penalty, and the profile now measures 329.58 cycles per frame.
+the same penalty, and the profile measured 329.58 cycles per frame (350.01
+since the two-step feedback loop below).
 
 Decoded envelope curvature runs as a block-boundary pass at `P:$0080` in
 internal P RAM, where instruction fetches avoid the external-memory penalty;
@@ -500,27 +503,47 @@ per-rate constants `tools/generate_envelope_tables.py` composes from the
 exact ymfm per-tick recurrence over the average 20.337 envelope ticks per
 block: attack multiplies toward its exact fixed point at -1 (the addend is
 derived on the DSP as `a - 1`), and decay/sustain/release accumulate exact
-mean increments. Boundary checks apply the ADSR transitions — attack
+mean increments. A block plays one level, so a falling envelope plays the
+block's mean power (`rt5_env_lead`): without that the fastest decays came out
+up to 6.8 dB too loud. An attack that finishes at once starts its decay in the
+same block. Boundary checks apply the ADSR transitions — attack
 completes below four attenuation units in the block where the exact
 recurrence lands on zero, decay compares a sustain target cached at decay
 entry, and anything reaching full attenuation pins, silences its gains, and
 retires. A zero addend proves an operator can never move again, so it
 retires after one gain rebuild; retirement swaps the active-list tail into
-the walked slot. Gains rebuild as `tl * 2^(-level/64)` through a generated
-64-entry fraction table and per-octave shift, and only when the 10-bit
+the walked slot. Gains rebuild as `tl * 2^(-level/64)` through a 1024-entry
+table the kernel builds at start (`rt5_level_gain`), and only when the 10-bit
 attenuation actually moved. The amortized helpers — effective-rate decode
 with KSR, key/rate/total-level event handlers, and the activation list —
 live in the external island with the generated tables. The capture harness
 derives mid-block levels analytically from the same defining recurrence, so
 no mid-block state is stored.
 
-Hatari measures 329.58 instruction cycles per frame over 8,192 frames and 256
-blocks against the 489.40-cycle budget, leaving 159.82 cycles (32.7%); the
-ROM kernel before the 1024-step table measured 336.60.
-Those 159.82 cycles are not all spare capacity. The window is bracketed between
+### Two-step feedback and the noise level
+
+The chip runs operator 1's feedback at 62.5 kHz. One step a codec frame feeds
+back a mean over 1.9 times as long, which from feedback level 4 on changes the
+timbre and at level 6 raised it by 3.6 dB. From level 4 on the loop therefore
+takes two half steps a frame and puts out their mean (`rt5_feedback_steps`).
+It costs about ten cycles a frame and channel more, so `rt5_feedback_pace`
+checks at every block whether the period will still be done in time — from the
+words played, the blocks left, their measured time and the writes still queued
+— and gives the plain loop to the blocks that would be late. Both loops share
+the history and the phase, so the change makes no click.
+
+Noise stepped once a codec frame puts all its power below 16.4 kHz, where the
+chip spreads it up to 31.25 kHz. `rt5_noise_shares` scales it to the part that
+the chip has in the codec's range (0.72 at the fastest rate).
+
+Hatari measures 350.01 instruction cycles per frame over 8,192 frames and 256
+blocks against the 489.40-cycle budget, leaving 139.39 cycles (28.5%), with
+the two-step loop in every block; before it the kernel measured 329.58, and
+the ROM kernel before the 1024-step table 336.60.
+Those 139.39 cycles are not all spare capacity. The window is bracketed between
 two render markers, so it excludes the SSI transmit interrupt, the host-port
-receive and the refill command; `make profile-dsp-live` measures the same DSP
-across 128 whole production periods of Xevious and finds 391.80 cycles per
+receive and the refill command; `make profile-dsp-live` measured the kernel of
+that time across 128 whole production periods of Xevious and found 391.80 cycles per
 frame of synthesis and transport plus 0.44 stalled on the 68030, i.e. 80.1%
 occupancy and a 97.16-cycle margin. At the true 16 MIPS DSP clock the pipelined
 Xevious run lands all 1,109 steady boundaries exactly 1024 words apart, down
@@ -569,7 +592,7 @@ standalone probe — write a pattern through `Y:$2000`, read it back through
 soak order in [`architecture.md`](architecture.md). The `P:$1400` ceiling
 therefore only protects the Y-resident table region. The window from the end
 of the external-Y reservation at `Y:$1f7f` through `Y:$26ff` is program space.
-The island at `P:$2000-$2af6` holds the generated per-rate tables, amortized
+The island at `P:$2000-$2ad1` holds the generated per-rate tables, amortized
 envelope helpers, relocated cold event-decode bodies, rt5 fixtures, and the
 exact global and timer helpers. A second island at `P:$2b20` sits just above
 the envelope block addends at `Y:$2b00-$2b1f` and carries the per-class
@@ -597,7 +620,7 @@ bits (`move b1,b`) before the zero guard. And TOS 4.02's `Dsp_BlkUnpacked`
 polls host-port TXDE only before its first word, then writes the rest of the
 block blind: any command whose receive loop starts more than about one
 host-write period after the command word consumes silently loses a word to
-the one-deep transmit latch. Protocol v24 gates every multi-word upload on a
+the one-deep transmit latch. The protocol gates every multi-word upload on a
 `$524459` ready token the DSP sends from immediately before its parked
 receive loop.
 
@@ -613,8 +636,8 @@ through `Dsp_BlkUnpacked`.
 The generated stream starts with magic `$4d584c`, followed by a section count
 and address/count/data records. The low program sections end below `P:$1400`
 and the stream carries both islands as additional sparse sections through
-`P:$2ba6`. The current image contains 7,865 initialized program words in
-fourteen merged sections. After installing them, the loader replies `$4c4f41`
+`P:$30a2`, then the sine table. The current image contains 10,003 initialized
+program words in fifteen sections. After installing them, the loader replies `$4c4f41`
 and jumps through
 the replaced reset vector at `P:$0000`. The build generator rejects a bootstrap
 above the 512-word XBIOS limit, any overlap with the reserved loader gap, non-P

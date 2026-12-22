@@ -1,6 +1,6 @@
 ; Host/DSP protocol. Keep in sync with src/dsp/protocol.inc.
 
-DSP_PROTOCOL_VERSION equ     25
+DSP_PROTOCOL_VERSION equ     26
 
 DSP_CMD_PING        equ     $010000
 DSP_CMD_WRITE_REG   equ     $020000
@@ -49,10 +49,11 @@ DSP_RT4_ALG3_CHECKSUM equ   $184eaf
 DSP_RT4_ALG4_CHECKSUM equ   $19054b
 DSP_RT4_ALG5_CHECKSUM equ   $ffc6a7
 DSP_RT4_ALG6_CHECKSUM equ   $662549
-DSP_RT5_PROFILE_CHECKSUM equ $b9f2c1
+DSP_RT5_PROFILE_CHECKSUM equ $21ef90
 DSP_RT_MIX_CHECKSUM equ      $18eff0
 
 DSP_REPLY_HELLO     equ     $4d5818
 DSP_REPLY_BLOCK_READY equ  $524459
 DSP_REPLY_OK        equ     $000000
+DSP_REPEATS_MAX     equ     255             ; a refill answer up to here counts repeated periods
 DSP_REPLY_ERROR     equ     $ffffff

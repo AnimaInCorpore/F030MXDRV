@@ -11,6 +11,9 @@
         global  mxdrv_ym_batch_enable
         global  mxdrv_ym_batch_disable
         global  mxdrv_ym_batch_copy
+        global  mxdrv_ym_batch_stamp
+        global  mxdrv_ym_stamp
+        global  mxdrv_ym_batch_count
         global  mxdrv_opm_buffer
 
         text
@@ -44,16 +47,16 @@ mxdrv_write_ym2151:
         tst.b   mxdrv_ym_batch_active
         beq     mxdrv_write_ym2151_direct
 
-        ; Realtime playback gives every write drained by one foreground pump
-        ; the same next-render timestamp. Keep those packed writes in order and
-        ; send them with the following PCM period instead of paying one XBIOS
-        ; transaction apiece on a 16 MHz 68030.
+        ; Realtime playback sends the writes of a period with its PCM instead of
+        ; paying one XBIOS transaction apiece on a 16 MHz 68030. Each carries in
+        ; its top byte the 32-frame block (0-15) of the period its sequencer tick
+        ; falls on; the DSP applies it there.
         movem.l d3-d6,-(sp)
         moveq   #0,d3
         move.w  mxdrv_ym_batch_count,d3
 
-        ; Every write in this batch lands on frame zero. Replace an earlier
-        ; write to the same latch with its final value while retaining the
+        ; The writes of one block land together. Replace an earlier write of
+        ; the block to the same latch with its final value while retaining the
         ; first-occurrence order (voice parameters therefore remain ahead of
         ; key-on). Register $08 key edges and $14 timer-control edges are never
         ; collapsed; $19 keeps AMD and PM-depth selectors distinct. A batch
@@ -112,6 +115,7 @@ mxdrv_write_ym2151_batch_append_edge:
         cmpi.w  #DSP_RT_BATCH_MAX,d3
         bcc     mxdrv_write_ym2151_batch_full
 mxdrv_write_ym2151_batch_append_slot:
+        bsr     mxdrv_write_ym2151_batch_word
         move.w  d3,d6
         lsl.w   #2,d6
         lea     mxdrv_ym_batch_words,a0
@@ -121,6 +125,7 @@ mxdrv_write_ym2151_batch_append_slot:
         moveq   #DSP_REPLY_OK,d0
         rts
 mxdrv_write_ym2151_batch_replace_slot:
+        bsr     mxdrv_write_ym2151_batch_word
         lsl.w   #2,d3
         lea     mxdrv_ym_batch_words,a0
         move.l  d0,(a0,d3.w)
@@ -145,6 +150,8 @@ mxdrv_write_ym2151_batch_full:
         subq.w  #1,d3
 mxdrv_write_ym2151_flush:
         move.l  (a0)+,d0
+        andi.l  #$0000ffff,d0           ; (the stamp's place holds the command)
+        ori.l   #DSP_CMD_WRITE_REG,d0
         bsr     dsp_exchange
         dbra    d3,mxdrv_write_ym2151_flush
         clr.w   mxdrv_ym_batch_count
@@ -153,13 +160,31 @@ mxdrv_write_ym2151_flush:
         bsr     dsp_exchange
         movem.l (sp)+,d3-d6
         rts
+
+; The packed write d0 as a payload carries it: the block's stamp for the command.
+mxdrv_write_ym2151_batch_word:
+        swap    d0
+        move.w  mxdrv_ym_stamp,d0
+        swap    d0
+        rts
 mxdrv_write_ym2151_direct:
         bra     dsp_exchange
+
+; The writes from here on land on the period's 32-frame block d0.w (0-15). They
+; no longer merge with those of an earlier block. Preserves every register.
+mxdrv_ym_batch_stamp:
+        cmp.w   mxdrv_ym_stamp,d0
+        beq.s   mxdrv_ym_batch_stamp_same
+        move.w  d0,mxdrv_ym_stamp
+        addq.l  #1,mxdrv_ym_batch_generation
+mxdrv_ym_batch_stamp_same:
+        rts
 
 ; Enable/disable the production write accumulator. Conformance and direct API
 ; calls retain their synchronous command-02 behavior unless the player opts in.
 mxdrv_ym_batch_enable:
         clr.w   mxdrv_ym_batch_count
+        clr.w   mxdrv_ym_stamp
         addq.l  #1,mxdrv_ym_batch_generation
         clr.b   mxdrv_ym_batch_overflow
         move.b  #1,mxdrv_ym_batch_active
@@ -253,6 +278,8 @@ mxdrv_ym_batch_active:
 mxdrv_ym_batch_overflow:
         ds.b    1
 mxdrv_ym_batch_count:
+        ds.w    1
+mxdrv_ym_stamp:
         ds.w    1
 mxdrv_ym_batch_words:
         ds.l    DSP_RT_BATCH_MAX

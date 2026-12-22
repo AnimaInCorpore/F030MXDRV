@@ -67,13 +67,14 @@ The exact support boundary is documented in
 - Reproducible native-oracle, perceptual, smoke, stock-clock timing, endurance,
   and DSP-cycle gates.
 
-The integrated worst-case DSP profile measures 329.58 instruction cycles per
+The integrated worst-case DSP profile measures 350.01 instruction cycles per
 32.780 kHz frame against a 489.40-cycle budget. The exact scalar renderer costs
 12,271.21 cycles per native 62.5 kHz sample against a 256.68-cycle budget, so it
 is deliberately a test oracle rather than the production renderer.
 
-Measured on production material rather than on a bracketed fixture, the DSP
-now occupies 80.1% of that budget — 391.80 cycles of synthesis and transport
+Measured on production material before the two-step feedback loop and the
+faster envelope pass (Xevious has not been measured again since), the DSP
+occupied 80.1% of that budget — 391.80 cycles of synthesis and transport
 plus 0.44 cycles stalled on the 68030 — leaving 97.16 cycles per frame (it
 was 87.3% and 62.18 cycles before the eight-track FM work). The
 rise from the pre-pipeline 407.59 cycles was the payload receive moving into the
@@ -243,14 +244,17 @@ The 68030 owns the MXDRV-compatible API, file validation, track state, timing,
 and PDX decoding. The DSP owns YM2151 state, realtime FM synthesis, final PCM
 mixing, saturation, and SSI transport.
 
-Protocol v25 uses 24-bit host words. Production refills batch up to 224
-coalesced YM writes and 512 mono PDX frames; the DSP stages those writes into a
-32-entry rolling event FIFO, renders sixteen 32-frame blocks, and switches the
-inactive 1024-word stereo SSI buffer at the next complete boundary. A
+Protocol v26 uses 24-bit host words. Production refills batch up to 224
+coalesced YM writes, each stamped with the 32-frame block it belongs to, and
+512 mono PDX frames; the DSP stages those writes into a 256-entry rolling event
+FIFO, renders sixteen 32-frame blocks, and switches the inactive 1024-word
+stereo SSI buffer at the next complete boundary. The sequencer's ticks run on
+the audio's own time, so notes and samples start on the block they fall in, and
+when a period had to play again the ticks catch up. A
 drift-free 1920:1007 DDA maps the native 62.5 kHz YM clock to the Falcon quality
 rate.
 
-The executable embeds a 111-word `Dsp_ExecBoot` loader and a sparse 7,865-word
+The executable embeds a 111-word `Dsp_ExecBoot` loader and a sparse 10,003-word
 DSP program. This bypasses the converted-LOD size ceiling while retaining
 `ym2151.lod` as an inspectable build artifact.
 

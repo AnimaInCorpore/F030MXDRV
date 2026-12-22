@@ -59,12 +59,12 @@ All eleven bracketed profile reports are byte-identical between the two builds:
 | `profile-dsp-rt2` | 37.75 per codec frame (301.98 projected) | 326.27 | 0.93x |
 | `profile-dsp-rt3` | 37.70 per codec frame (301.61 projected) | 326.27 | 0.92x |
 | `profile-dsp-rt4-alg1..6` | 35.98-39.05 per codec frame (287.86-312.37 projected) | 326.27 | 0.88-0.96x |
-| `profile-dsp-rt5` | 329.58 per codec frame | 489.40 | 0.67x |
+| `profile-dsp-rt5` | 329.58 per codec frame (350.01 since the two-step feedback loop) | 489.40 | 0.67x (0.72x) |
 
 This is the expected result and it is worth stating plainly: the static budget
 analysis in [`dsp56001-notes.md`](dsp56001-notes.md) was never inflated by the
 emulator. `489.40 = 32,084,988 / 2 / 32,779.95` is the hardware's 16 MIPS, so
-the rt5 figure of 329.58 cycles per frame with 32.7% spare is a
+the rt5 figure of 350.01 cycles per frame with 28.5% spare is a
 statement about a real Falcon. Only the *emulated machine* was twice as fast as
 the one those numbers describe.
 
@@ -256,8 +256,8 @@ rewrite and both fixed and gated since (see below).
 - **Algorithms 4 and 5 decode the pan class once per channel**, not once
   per carrier, from the second island.
 - **Burst-commit bug fixed.** When a period's batch exceeded the 32-entry
-  rolling queue, the full-queue path drained the due entries through the
-  decoders, which scratch `r2`, while `rt5_commit_runtime_events` was walking
+  rolling queue (256 entries since protocol v26, which holds any batch), the
+  full-queue path drained the due entries through the decoders, which scratch `r2`, while `rt5_commit_runtime_events` was walking
   `r2` through the staged burst; every write after the 32nd was replaced by
   whatever the stale pointer addressed. STAGE5 batches reach 137 words,
   STAGE6 38, Xevious 43. The walker is now parked across the drain.
@@ -293,8 +293,9 @@ which drives two channels with the OPM LFO, renders its typical payload at
 422 cycles per frame instead of 415 and misses 40 boundaries instead of 25;
 STAGE6 still misses none, and the rt5 profile gate rises from 331.69 to
 336.60 cycles per frame. (The 1024-step sine and the move of the stage loops
-into internal P RAM later brought it to 329.58; the live figures in this
-section predate that and have not been re-measured.)
+into internal P RAM later brought it to 329.58, and the two-step feedback loop
+of 2026-12-22 to 350.01; the live figures in this section predate all three and
+have not been re-measured.)
 
 What remains is measured, not guessed: the STAGE5 payloads that still miss
 are key-on and voice-load bursts where the envelope walk and gain rebuilds

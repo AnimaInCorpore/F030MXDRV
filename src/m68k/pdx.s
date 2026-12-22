@@ -15,6 +15,9 @@
         global  mxdrv_pdx_active_mask
         global  mxdrv_pdx_mix_frame
         global  mxdrv_pdx_mix_block
+        global  mxdrv_pdx_period_begin
+        global  mxdrv_pdx_period_end
+        global  mxdrv_pdx_period_cancel
         global  mxdrv_pdx_detect_table
 
 PDX_SAMPLE_COUNT        equ     96
@@ -41,10 +44,14 @@ PDX_VOICE_SCALED_CURRENT equ    24
 PDX_VOICE_SCALED_NEXT   equ     28
 PDX_VOICE_CACHE_PTR     equ     32
 PDX_VOICE_CACHE_LEFT    equ     36
-PDX_VOICE_BYTES         equ     40
+PDX_VOICE_PREVIOUS      equ     40              ; the sample before the current one (cached voices)
+PDX_VOICE_BYTES         equ     44
 PDX_VOICE_COUNT         equ     8
 PDX_RESAMPLE_DENOMINATOR equ    3021
 PDX_MIX_BLOCK_FRAMES    equ     DSP_RT_MIX_FRAME_COUNT
+; Up to this many voices sounding together have their samples' steps placed inside
+; the frame (PDX_STEPPED_PASS); more hold whole frames, for the 68030's time.
+PDX_STEPPED_VOICES      equ     2
 
 ; Bytes left untouched below the TPA ceiling for the supervisor/user stack
 ; TOS parked there at process entry. The driver's call depth is shallow, so
@@ -56,6 +63,110 @@ PDX_BP_HITPA            equ     $04
 PDX_BP_BSSBASE          equ     $18
 PDX_BP_BSSLEN           equ     $1c
 
+
+; \1.l to the signed 16-bit range.
+PDX_CLAMP macro
+        cmpi.l  #32767,\1
+        ble.s   .low\@
+        move.l  #32767,\1
+.low\@:
+        cmpi.l  #-32768,\1
+        bge.s   .done\@
+        move.l  #-32768,\1
+.done\@:
+        endm
+
+; The d4.w+1 frames of a decoded voice (pdx_mix_cached_open), d6 = its current
+; scaled sample: \1 label, \2 the store (move.l or add.l) to (\3)+, \4 = 1 for a
+; gain, \5 = 1 to clamp, \6 where the voice ends, its last sample just stored.
+PDX_CACHED_PASS macro
+\1:
+        \2  d6,(\3)+
+        add.w   d3,d2
+        bcc.s   \1_next
+        subq.l  #1,d5
+        bcs     \6
+        sub.w   d0,d2
+        move.w  (a0)+,d6
+        ifne    \4
+        muls.w  d1,d6
+        asr.l   #8,d6
+        asr.l   #4,d6
+        else
+        ext.l   d6
+        endc
+        ifne    \5
+        PDX_CLAMP d6
+        endc
+\1_next:
+        dbra    d4,\1
+        endm
+
+; The same with each sample's step at its own place inside a frame: the first
+; frame of a sample is the one before it up to the step and the sample after it,
+; phase / rate of the frame. (On whole frames a step comes up to a frame late,
+; each by another amount: noise 28-33 dB under a voice between 300 Hz and 6 kHz,
+; against 40-58 dB so.)
+; in: a4 = the rate's weights (pdx_mix_stepped_open); d0 and d7 are scratch.
+PDX_STEPPED_PASS macro
+        move.w  d2,d7
+        add.w   d0,d7                   ; the phase
+        cmp.w   d3,d7
+        bcc.s   \1
+        move.w  d7,d2                   ; it starts on a sample's first frame
+        addq.w  #1,d4
+        move.w  -2(a0),d6
+        move.w  PDX_VOICE_PREVIOUS(a2),d7
+        bra.s   \1_step
+\1:
+        \2  d6,(\3)+
+        add.w   d3,d2
+        bcc.s   \1_next
+        subq.l  #1,d5
+        bcs     \6
+        move.w  (a0)+,d6
+        move.w  -4(a0),d7
+\1_step:                                ; d6 = the sample, d7 = the one before it
+        ext.l   d6
+        ext.l   d7
+        move.l  d6,d0
+        sub.l   d7,d0
+        asr.l   #1,d0                   ; (17 bits)
+        muls.w  (a4,d2.w*2),d0
+        subi.w  #PDX_RESAMPLE_DENOMINATOR,d2
+        asr.l   #8,d0
+        asr.l   #6,d0
+        add.l   d7,d0
+        ifne    \4
+        muls.w  d1,d6
+        asr.l   #8,d6
+        asr.l   #4,d6
+        muls.w  d1,d0
+        asr.l   #8,d0
+        asr.l   #4,d0
+        endc
+        ifne    \5
+        PDX_CLAMP d6
+        PDX_CLAMP d0
+        endc
+        dbra    d4,\1_first
+        bra.s   \1_done
+\1_first:
+        \2  d0,(\3)+
+        add.w   d3,d2                   ; (no crossing: a sample lasts two frames or more)
+\1_next:
+        dbra    d4,\1
+\1_done:
+        endm
+
+; phase / rate in Q15 for every phase a sample can start with.
+PDX_STEP_WEIGHTS macro
+pdx_step_phase set 0
+        rept    \1
+        dc.w    (pdx_step_phase*32768)/\1
+pdx_step_phase set pdx_step_phase+1
+        endr
+        endm
 
         text
 
@@ -288,7 +399,7 @@ pdx_decode_end:
 mxdrv_pdx_reset:
         lea     pdx_adpcm_reference_state,a0
         moveq   #0,d0
-        move.w  #167,d1                ; 336 bytes, including pan/padding
+        move.w  #(PDX_DECODER_BYTES+PDX_VOICE_COUNT*PDX_VOICE_BYTES+2)/2-1,d1 ; with pan/padding
 pdx_reset_loop:
         move.w  d0,(a0)+
         dbra    d1,pdx_reset_loop
@@ -485,6 +596,7 @@ mxdrv_pdx_voice_start:
         bhi     pdx_voice_error
         cmpi.w  #15,d4
         bhi     pdx_voice_error
+        bsr     pdx_period_sync
 
         mulu.w  #PDX_VOICE_BYTES,d5
         lea     pdx_voices,a2
@@ -499,6 +611,7 @@ mxdrv_pdx_voice_start:
         move.b  d2,PDX_VOICE_RATE(a2)
         move.b  d4,PDX_VOICE_VOLUME(a2)
         clr.w   PDX_VOICE_PHASE(a2)
+        clr.w   PDX_VOICE_PREVIOUS(a2)
         move.b  d3,pdx_pcm_pan
         bsr     pdx_cache_advance
         tst.l   d1
@@ -532,6 +645,7 @@ mxdrv_pdx_voice_stop:
         move.w  d0,d1
         cmpi.w  #PDX_VOICE_COUNT,d1
         bcc     pdx_voice_error
+        bsr     pdx_period_sync
         mulu.w  #PDX_VOICE_BYTES,d1
         lea     pdx_voices,a0
         adda.l  d1,a0
@@ -555,6 +669,7 @@ mxdrv_pdx_voice_set_volume:
         bcc     pdx_voice_error
         cmpi.w  #15,d1
         bhi     pdx_voice_error
+        bsr     pdx_period_sync
         mulu.w  #PDX_VOICE_BYTES,d2
         lea     pdx_voices,a0
         adda.l  d2,a0
@@ -680,8 +795,10 @@ pdx_mix_done:
 ; The PCM8 pan register is global, so the realtime wire format carries it once
 ; followed by 512 mono samples instead of expanding every frame to left/right
 ; on the 68030. Walking voices outside frames also avoids seven inactive-slot
-; tests per frame. The stream remains exact-clock zero-order PCM; the DSP-side
-; receive filter suppresses its strongest images without taxing the 68030.
+; tests per frame. The stream holds each sample on its exact clock, as the chip
+; does, with the step inside its frame (PDX_STEPPED_PASS) while no more than
+; PDX_STEPPED_VOICES sound; the DSP-side receive filter suppresses its strongest
+; images without taxing the 68030.
 ; in: a3 = longword-aligned destination
 ; out: [a3] = pan (0-3), followed by DSP_RT_MIX_FRAME_COUNT signed samples
 ; out: d0.l = payload words written (the pan word plus any samples)
@@ -717,11 +834,126 @@ pdx_mix_block_silence_next:
 
 pdx_mix_block_active:
         move.l  d0,(a3)+
+        move.w  #PDX_MIX_BLOCK_FRAMES,pdx_mix_frames
         bsr     pdx_mix_block_voices
         move.l  #DSP_RT_PCM_WORD_COUNT,d0
         rts
 
+; The production player's period, rendered while its sequencer ticks run: a tick
+; that changes a voice first has the voices rendered as they are up to its own
+; 32-frame block (mxdrv_ym_stamp), so a PCM note starts and ends on the block
+; its FM writes land on.
+; in: a3 = the pan word's place, DSP_RT_MIX_FRAME_COUNT sample longwords after it
+mxdrv_pdx_period_begin:
+        move.l  a3,pdx_period_base
+        clr.w   pdx_period_frames
+        clr.b   pdx_period_sounding
+        move.b  #1,pdx_period_open
+        rts
+
+mxdrv_pdx_period_cancel:
+        clr.b   pdx_period_open
+        rts
+
+; The rest of the period and its pan word.
+; out: d0.l = payload words at the pan word's place (1 for a silent period)
+mxdrv_pdx_period_end:
+        movem.l d1-d7/a0-a3,-(sp)
+        move.w  #PDX_MIX_BLOCK_FRAMES,d0
+        bsr     pdx_period_render
+        clr.b   pdx_period_open
+        movea.l pdx_period_base,a3
+        moveq   #0,d1
+        move.b  pdx_pcm_pan,d1
+        move.l  #DSP_RT_PCM_WORD_COUNT,d0
+        tst.b   pdx_period_sounding
+        bne.s   pdx_period_end_pan
+        bset    #DSP_RT_PCM_SILENT_BIT,d1       ; (see mxdrv_pdx_mix_block)
+        moveq   #1,d0
+pdx_period_end_pan:
+        move.l  d1,(a3)
+        movem.l (sp)+,d1-d7/a0-a3
+        rts
+
+; A voice is about to change at the current tick's block. Preserves everything;
+; outside the player's period (the conformance paths) it does nothing.
+pdx_period_sync:
+        tst.b   pdx_period_open
+        beq.s   pdx_period_sync_done
+        movem.l d0-d7/a0-a3,-(sp)
+        move.w  mxdrv_ym_stamp,d0
+        lsl.w   #5,d0
+        bsr     pdx_period_render
+        movem.l (sp)+,d0-d7/a0-a3
+pdx_period_sync_done:
+        rts
+
+; Render the open period from where it stands up to frame d0.w (a multiple of
+; 32). Leading silence costs nothing until a voice sounds.
+pdx_period_render:
+        move.w  pdx_period_frames,d4
+        sub.w   d4,d0
+        bls.s   pdx_period_render_done
+        add.w   d0,pdx_period_frames
+        movea.l pdx_period_base,a3
+        addq.l  #4,a3
+        lea     pdx_voices,a2
+        moveq   #PDX_VOICE_COUNT-1,d1
+        moveq   #0,d5
+pdx_period_count:
+        tst.b   PDX_VOICE_ACTIVE(a2)
+        beq.s   pdx_period_count_next
+        addq.w  #1,d5
+        movea.l a2,a0
+pdx_period_count_next:
+        lea     PDX_VOICE_BYTES(a2),a2
+        dbra    d1,pdx_period_count
+        tst.b   pdx_period_sounding
+        bne.s   pdx_period_render_place
+        tst.w   d5
+        beq.s   pdx_period_render_done
+        move.b  #1,pdx_period_sounding
+        move.w  d4,d1                   ; the silence before the first voice
+        bsr.s   pdx_period_zero
+        bra.s   pdx_period_render_voices
+pdx_period_render_place:
+        moveq   #0,d1
+        move.w  d4,d1
+        lsl.l   #2,d1
+        adda.l  d1,a3
+        tst.w   d5
+        bne.s   pdx_period_render_voices
+        move.w  d0,d1
+        bra.s   pdx_period_zero
+pdx_period_render_voices:
+        move.w  d0,pdx_mix_frames
+        bra     pdx_mix_block_voices
+pdx_period_render_done:
+        rts
+
+; d1.w silent frames (a multiple of 32, or none) at (a3)+
+pdx_period_zero:
+        lsr.w   #3,d1
+        beq.s   pdx_period_zero_done
+        subq.w  #1,d1
+        moveq   #0,d2
+pdx_period_zero_loop:
+        rept    8
+        move.l  d2,(a3)+
+        endr
+        dbra    d1,pdx_period_zero_loop
+pdx_period_zero_done:
+        rts
+
+; Mix pdx_mix_frames frames (a multiple of 32) of the d5.w active voices, a0 the
+; last of them, to (a3)+.
 pdx_mix_block_voices:
+        move.l  a4,-(sp)
+        bsr.s   pdx_mix_block_passes
+        movea.l (sp)+,a4
+        rts
+
+pdx_mix_block_passes:
         ; Producer seam: splits a dense sequencer drain from the mix passes so
         ; a posted payload never waits behind both. Register-transparent, and
         ; a fall-through while nothing is posted (every conformance path).
@@ -732,9 +964,10 @@ pdx_mix_block_voices:
         ; A lone voice needs no accumulation buffer. This folds the former
         ; clear, read/modify/write mix, and final copy into one output pass;
         ; source-clock and retirement ordering stay identical to the general
-        ; mixer so the generated PCM words remain bit-exact.
+        ; mixer, which gives the same PCM words for a voice beside a silent one.
         movea.l a0,a2
-        move.w  #PDX_MIX_BLOCK_FRAMES-1,d4
+        move.w  pdx_mix_frames,d4
+        subq.w  #1,d4
         moveq   #0,d2
         move.w  PDX_VOICE_PHASE(a2),d2
         moveq   #0,d3
@@ -743,45 +976,21 @@ pdx_mix_block_voices:
         lea     pdx_rate_phase(pc),a0
         move.w  (a0,d3.w),d3
         move.l  PDX_VOICE_SCALED_CURRENT(a2),d6
-        cmpi.b  #8,PDX_VOICE_VOLUME(a2)
-        bne     pdx_mix_block_single_frame
         tst.l   PDX_VOICE_CACHE_PTR(a2)
         beq     pdx_mix_block_single_frame
 
-        ; The precached unity-gain path is the production legacy-ADPCM hot
-        ; case. Its samples are already signed 16-bit output values, so clamp
-        ; checks and Q12 rescaling are identities. Advance the cache inline to
-        ; avoid three nested calls at every source-rate crossing.
-pdx_mix_block_single_cached_frame:
-        move.l  d6,(a3)+
-        add.w   d3,d2
-        cmpi.w  #PDX_RESAMPLE_DENOMINATOR,d2
-        bcs     pdx_mix_block_single_cached_next
-        subi.w  #PDX_RESAMPLE_DENOMINATOR,d2
-        move.w  d2,PDX_VOICE_PHASE(a2)
-        tst.b   PDX_VOICE_NEXT_VALID(a2)
-        beq     pdx_mix_block_single_end_voice
-        move.w  PDX_VOICE_NEXT(a2),PDX_VOICE_CURRENT(a2)
-        move.l  PDX_VOICE_SCALED_NEXT(a2),d6
-        move.l  d6,PDX_VOICE_SCALED_CURRENT(a2)
-        tst.l   PDX_VOICE_CACHE_LEFT(a2)
-        beq     pdx_mix_block_single_cached_tail
-        movea.l PDX_VOICE_CACHE_PTR(a2),a0
-        move.w  (a0)+,d0
-        ext.l   d0
-        move.l  a0,PDX_VOICE_CACHE_PTR(a2)
-        subq.l  #1,PDX_VOICE_CACHE_LEFT(a2)
-        move.w  d0,PDX_VOICE_NEXT(a2)
-        move.l  d0,PDX_VOICE_SCALED_NEXT(a2)
-        bra     pdx_mix_block_single_cached_next
-pdx_mix_block_single_cached_tail:
-        move.w  PDX_VOICE_CURRENT(a2),PDX_VOICE_NEXT(a2)
-        move.l  d6,PDX_VOICE_SCALED_NEXT(a2)
-        clr.b   PDX_VOICE_NEXT_VALID(a2)
-pdx_mix_block_single_cached_next:
-        dbra    d4,pdx_mix_block_single_cached_frame
-        move.w  d2,PDX_VOICE_PHASE(a2)
-        rts
+        ; A decoded voice runs out of registers: a frame costs a store and a
+        ; phase step, a source sample a fetch and its gain. The samples are
+        ; signed 16-bit values, so at unity gain they need no clamp either.
+        bsr     pdx_mix_stepped_open
+        cmpi.w  #4096,d1
+        bne     pdx_mix_single_gain
+        PDX_STEPPED_PASS pdx_mix_single_unity,move.l,a3,0,0,pdx_mix_block_single_end_voice
+        bra     pdx_mix_cached_close
+pdx_mix_single_gain:
+        PDX_CLAMP d6
+        PDX_STEPPED_PASS pdx_mix_single_scaled,move.l,a3,1,1,pdx_mix_block_single_end_voice
+        bra     pdx_mix_cached_close
 
 pdx_mix_block_single_frame:
         move.l  d6,d0
@@ -832,10 +1041,16 @@ pdx_mix_block_single_done:
         rts
 
 pdx_mix_block_render:
+        move.w  d5,pdx_mix_sounding
         ; Eight zeroed registers per movem clear 32 bytes/instruction instead
-        ; of one longword each; 512 frames divides the 8-register span evenly.
+        ; of one longword each; the frames are a multiple of the 8-register span.
         ; d4 is dead here — the per-voice loop below sets it fresh before its
         ; first read — so all eight of d0-d7 are free for the broadcast.
+        lea     pdx_mix_block_buffer,a1
+        moveq   #0,d0
+        move.w  pdx_mix_frames,d0
+        lsl.l   #2,d0
+        lea     (a1,d0.l),a0
         moveq   #0,d0
         move.l  d0,d1
         move.l  d0,d2
@@ -844,8 +1059,6 @@ pdx_mix_block_render:
         move.l  d0,d5
         move.l  d0,d6
         move.l  d0,d7
-        lea     pdx_mix_block_buffer,a1
-        lea     pdx_mix_block_buffer+PDX_MIX_BLOCK_FRAMES*4,a0
 pdx_mix_block_clear:
         movem.l d0-d7,(a1)
         adda.l  #32,a1
@@ -859,7 +1072,8 @@ pdx_mix_block_voice:
         beq     pdx_mix_block_next_voice
 
         lea     pdx_mix_block_buffer,a1
-        move.w  #PDX_MIX_BLOCK_FRAMES-1,d4
+        move.w  pdx_mix_frames,d4
+        subq.w  #1,d4
         moveq   #0,d2
         move.w  PDX_VOICE_PHASE(a2),d2
         moveq   #0,d3
@@ -868,6 +1082,38 @@ pdx_mix_block_voice:
         lea     pdx_rate_phase(pc),a0
         move.w  (a0,d3.w),d3
         move.l  PDX_VOICE_SCALED_CURRENT(a2),d6
+        tst.l   PDX_VOICE_CACHE_PTR(a2)
+        beq     pdx_mix_block_frame
+
+        cmpi.w  #PDX_STEPPED_VOICES,pdx_mix_sounding
+        bls     pdx_mix_block_stepped
+        bsr     pdx_mix_cached_open
+        cmpi.w  #4096,d1
+        bne     pdx_mix_block_gain
+        PDX_CACHED_PASS pdx_mix_block_unity,add.l,a1,0,0,pdx_mix_block_end_voice
+        bsr     pdx_mix_cached_close
+        bra     pdx_mix_block_next_voice
+pdx_mix_block_gain:
+        PDX_CACHED_PASS pdx_mix_block_scaled,add.l,a1,1,0,pdx_mix_block_end_voice
+        bsr     pdx_mix_cached_close
+        bra     pdx_mix_block_next_voice
+
+pdx_mix_block_stepped:
+        move.w  d7,pdx_mix_voices_left
+        bsr     pdx_mix_stepped_open
+        cmpi.w  #4096,d1
+        bne     pdx_mix_block_stepped_gain
+        PDX_STEPPED_PASS pdx_mix_block_step_unity,add.l,a1,0,0,pdx_mix_block_stepped_end
+        bra     pdx_mix_block_stepped_done
+pdx_mix_block_stepped_gain:
+        PDX_STEPPED_PASS pdx_mix_block_step_scaled,add.l,a1,1,0,pdx_mix_block_stepped_end
+pdx_mix_block_stepped_done:
+        bsr     pdx_mix_cached_close
+        move.w  pdx_mix_voices_left,d7
+        bra     pdx_mix_block_next_voice
+pdx_mix_block_stepped_end:
+        move.w  pdx_mix_voices_left,d7
+        bra     pdx_mix_block_end_voice
 
 pdx_mix_block_frame:
         add.l   d6,(a1)+
@@ -907,24 +1153,77 @@ pdx_mix_block_next_voice:
         ; Saturate only after all voices have accumulated, matching the scalar
         ; mixer, then leave panning to the DSP-side planar expansion.
         lea     pdx_mix_block_buffer,a1
-        move.w  #PDX_MIX_BLOCK_FRAMES-1,d4
+        move.w  pdx_mix_frames,d4
+        subq.w  #1,d4
 pdx_mix_block_store:
         move.l  (a1)+,d0
-        cmpi.l  #32767,d0
-        ble     pdx_mix_block_clamp_low
-        move.l  #32767,d0
-pdx_mix_block_clamp_low:
-        cmpi.l  #-32768,d0
-        bge     pdx_mix_block_sample_ready
-        move.l  #-32768,d0
-pdx_mix_block_sample_ready:
+        PDX_CLAMP d0
         move.l  d0,(a3)+
         dbra    d4,pdx_mix_block_store
         rts
 
+; The same as pdx_mix_cached_open for PDX_STEPPED_PASS: a4 = the weights too.
+pdx_mix_stepped_open:
+        moveq   #0,d0
+        move.b  PDX_VOICE_RATE(a2),d0
+        add.w   d0,d0
+        lea     pdx_step_weights,a4
+        adda.w  pdx_step_weight_offset(pc,d0.w),a4
+
+; A decoded voice's stream in registers, for one pass of PDX_CACHED_PASS.
+; in:  a2 = voice, d2.w = its phase
+; out: a0 -> the sample after the current one, d5.l = the samples left from
+;      there, d1.w = Q12 gain, d2.w = phase-3021 (the add carries at a crossing),
+;      d0.w = 3021
+pdx_mix_cached_open:
+        movea.l PDX_VOICE_CACHE_PTR(a2),a0
+        move.l  PDX_VOICE_CACHE_LEFT(a2),d5
+        tst.b   PDX_VOICE_NEXT_VALID(a2)
+        beq.s   pdx_mix_cached_open_last
+        subq.l  #2,a0                   ; the prefetched one is not used yet
+        addq.l  #1,d5
+pdx_mix_cached_open_last:
+        moveq   #0,d1
+        move.b  PDX_VOICE_VOLUME(a2),d1
+        add.w   d1,d1
+        move.w  pdx_volume_q12(pc,d1.w),d1
+        move.w  #PDX_RESAMPLE_DENOMINATOR,d0
+        sub.w   d0,d2
+        rts
+
+pdx_step_weight_offset:                 ; in bytes, by rate code (pdx_rate_phase)
+        dc.w    0,2*360,2*840,2*1560,2*2520
+
+; Put the stream back as the per-sample paths keep it: the current sample, the
+; prefetched one and their scaled values. (A pass is 32 frames or more, three
+; samples or more at the lowest rate: the one before the current is behind it.)
+pdx_mix_cached_close:
+        addi.w  #PDX_RESAMPLE_DENOMINATOR,d2
+        move.w  d2,PDX_VOICE_PHASE(a2)
+        move.w  -4(a0),PDX_VOICE_PREVIOUS(a2)
+        move.w  -2(a0),d0
+        move.w  d0,PDX_VOICE_CURRENT(a2)
+        sf      PDX_VOICE_NEXT_VALID(a2)
+        tst.l   d5
+        beq.s   pdx_mix_cached_close_last
+        move.w  (a0)+,d0
+        subq.l  #1,d5
+        move.b  #1,PDX_VOICE_NEXT_VALID(a2)
+pdx_mix_cached_close_last:
+        move.w  d0,PDX_VOICE_NEXT(a2)
+        move.l  a0,PDX_VOICE_CACHE_PTR(a2)
+        move.l  d5,PDX_VOICE_CACHE_LEFT(a2)
+        bra     pdx_mix_rescale_voice
+
+; PCM8 volume codes 0-15 are -16 dB through +14 dB in 2 dB steps. These
+; signed Q12 gains make code 8 exactly unity.
+pdx_volume_q12:
+        dc.w    649,817,1029,1295,1631,2053,2584,3254
+        dc.w    4096,5157,6492,8173,10289,12953,16306,20529
+
 ; Return the cached volume-scaled source point. Reconstruction filtering is
 ; performed while the DSP expands this stream, leaving the stock 16 MHz 68030
-; staging loop with no per-frame interpolation arithmetic.
+; staging loop with no arithmetic on the frames that hold a sample.
 pdx_mix_scaled_current:
         move.l  PDX_VOICE_SCALED_CURRENT(a2),d0
         rts
@@ -1010,11 +1309,12 @@ pdx_adpcm_index_shift:
 pdx_rate_phase:
         dc.w    360,480,720,960,1440
 
-; PCM8 volume codes 0-15 are -16 dB through +14 dB in 2 dB steps. These
-; signed Q12 gains make code 8 exactly unity.
-pdx_volume_q12:
-        dc.w    649,817,1029,1295,1631,2053,2584,3254
-        dc.w    4096,5157,6492,8173,10289,12953,16306,20529
+pdx_step_weights:
+        PDX_STEP_WEIGHTS 360
+        PDX_STEP_WEIGHTS 480
+        PDX_STEP_WEIGHTS 720
+        PDX_STEP_WEIGHTS 960
+        PDX_STEP_WEIGHTS 1440
 
         bss
 
@@ -1027,6 +1327,20 @@ pdx_pcm_pan:
         ds.b    1                       ; keep reset span word-aligned
 pdx_mix_block_buffer:
         ds.l    PDX_MIX_BLOCK_FRAMES
+pdx_period_base:
+        ds.l    1                       ; the open period's pan word
+pdx_period_frames:
+        ds.w    1                       ; how much of it is rendered
+pdx_mix_frames:
+        ds.w    1                       ; the frames of the current mix pass
+pdx_mix_sounding:
+        ds.w    1                       ; its voices, when more than one
+pdx_mix_voices_left:
+        ds.w    1                       ; the loop count beside a stepped pass
+pdx_period_open:
+        ds.b    1
+pdx_period_sounding:
+        ds.b    1                       ; it holds samples, not only silence
         even
 
 ; Precache state: rebuilt in full on every call $03, so none of this needs a

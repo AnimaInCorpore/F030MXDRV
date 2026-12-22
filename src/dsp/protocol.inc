@@ -1,6 +1,6 @@
 ; Host/DSP protocol. Keep in sync with src/m68k/protocol.i.
 
-DSP_PROTOCOL_VERSION equ     25
+DSP_PROTOCOL_VERSION equ     26
 
 DSP_CMD_PING        equ     $010000
 DSP_CMD_WRITE_REG   equ     $020000
@@ -38,6 +38,9 @@ DSP_RT_PCM_WORD_COUNT equ   513
 ; words at all, the DSP renders the silent block itself.
 DSP_RT_PCM_SILENT_BIT equ   2
 DSP_RT_EVENT_MAX equ        32
+; The rolling event queue: a payload's whole burst lands in the future, each write at its own block.
+DSP_RT_QUEUE_SIZE equ       256
+DSP_RT_QUEUE_MASK equ       255
 DSP_RT_BATCH_MAX equ        224
 DSP_RT_MIX_BLOCK_COUNT equ 16
 DSP_RT_PROFILE_FRAMES equ  2048

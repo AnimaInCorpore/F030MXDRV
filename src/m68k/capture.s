@@ -76,7 +76,7 @@ capture_try_run:
         tst.l   d0
         bne     capture_audio_failed
 
-        ; The whole scenario fits the 32-entry ring, so queue everything
+        ; A scenario (32 events at most) fits the 256-entry ring, so queue all
         ; before the first rendered frame; entries due at time zero are
         ; drained ahead of frame zero's block.
         bra     capture_queue_next

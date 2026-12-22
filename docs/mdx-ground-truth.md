@@ -133,6 +133,20 @@ sequencer's synchronous DSP transfers are legal. Applications must therefore
 pump regularly; timing accumulation is automatic, while DSP command execution
 is deliberately deferred out of interrupt context.
 
+The TTP player does not use that pump. It prepares a 512-frame period ahead of
+the DSP, so `mxdrv_mdx_period_pump` runs the ticks on the audio's own time: in
+units of 1/1007 native sample a period is `512 * 1920`, a tick
+`(256 - tempo) * 16 * 1007` and one of the period's sixteen blocks
+`32 * 1920`, all exact. Each tick's register writes carry the number of the
+block it falls in, and a PCM voice starts on that block's first frame. Notes
+therefore land within a block (1 ms) of the song's grid; before, they landed
+on whole periods of 15.6 ms. When a period is late the DSP plays
+the last one again and reports it with the next payload; the ticks of as many
+periods then run at once, so an overloaded song loses detail but holds its
+tempo. `mxdrv_mdx_period_start` places the second tick one tick after the first,
+which playback runs before the audio starts. The player prepares the first two
+periods before it starts SSI.
+
 ## Integration fixture
 
 The Hatari harness first copies a nine-track legacy MDX whose PCM track issues
